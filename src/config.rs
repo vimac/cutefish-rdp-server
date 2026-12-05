@@ -5,6 +5,7 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use crate::confirm::ConfirmMode;
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone)]
@@ -18,6 +19,9 @@ pub struct Config {
     /// Monitor to capture, by wl_output name or 1-based index; `None` takes
     /// the first one.
     pub output: Option<String>,
+    /// How incoming connections are approved; switchable at runtime from the
+    /// tray. Initial value comes from `CUTEFISH_RDP_CONFIRM`.
+    pub confirm: ConfirmMode,
 }
 
 impl Config {
@@ -33,6 +37,7 @@ impl Config {
             password: String::new(),
             max_fps: 10,
             output: None,
+            confirm: ConfirmMode::Ask,
         }
     }
 
@@ -67,6 +72,14 @@ impl Config {
         config.output = env::var_os("CUTEFISH_RDP_OUTPUT")
             .map(|value| value.to_string_lossy().trim().to_string())
             .filter(|value| !value.is_empty());
+        config.confirm = match env::var_os("CUTEFISH_RDP_CONFIRM") {
+            Some(value) => {
+                ConfirmMode::parse(&value.to_string_lossy()).ok_or(Error::InvalidConfig {
+                    reason: "CUTEFISH_RDP_CONFIRM must be 'ask' or 'auto'",
+                })?
+            }
+            None => ConfirmMode::Ask,
+        };
         config.validate_listener()?;
         Ok(config)
     }
@@ -100,6 +113,17 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirm_mode_is_parsed() {
+        assert_eq!(ConfirmMode::parse("ask"), Some(ConfirmMode::Ask));
+        assert_eq!(ConfirmMode::parse("AUTO"), Some(ConfirmMode::Auto));
+        assert_eq!(ConfirmMode::parse(" auto "), Some(ConfirmMode::Auto));
+        assert_eq!(ConfirmMode::parse(""), None);
+        assert_eq!(ConfirmMode::parse("yes"), None);
+        assert_eq!(ConfirmMode::Ask.as_str(), "ask");
+        assert_eq!(ConfirmMode::Auto.as_str(), "auto");
+    }
 
     #[test]
     fn probe_config_is_valid() {

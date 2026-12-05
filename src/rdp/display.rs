@@ -16,10 +16,8 @@ use crate::frame::FrameSlot;
 
 pub struct DisplayUpdates {
     frames: Arc<FrameSlot>,
-    size: DesktopSize,
     pointer: RGBAPointer,
     sent_pointer: bool,
-    sent_resize: bool,
     egfx: Option<(GfxServerHandle, EventSender)>,
 }
 
@@ -38,13 +36,10 @@ impl RdpServerDisplayUpdates for DisplayUpdates {
             tokio::time::sleep(Duration::from_secs(3600)).await;
             return Ok(None);
         }
-        // Windows App with dynamic resolution enabled expects a size
-        // announcement before it accepts bitmap updates; FreeRDP does not
-        // care either way.
-        if !self.sent_resize {
-            self.sent_resize = true;
-            return Ok(Some(DisplayUpdate::Resize(self.size)));
-        }
+        // A Resize update here triggers a full deactivation-reactivation even
+        // when the size is unchanged, which several clients do not survive.
+        // The negotiated size always equals `self.size` (the client honors
+        // the server's capability announcement), so never resize proactively.
         let Some(frame) = self.frames.take().await else {
             return Ok(None);
         };
@@ -69,6 +64,9 @@ impl RdpServerDisplayUpdates for DisplayUpdates {
     }
 }
 
+/// Cheap to clone: every connection binder call hands the client a fresh
+/// handler sharing the same frame slot, pointer and EGFX wiring.
+#[derive(Clone)]
 pub struct Display {
     pub size: DesktopSize,
     pub pointer: RGBAPointer,
@@ -109,10 +107,8 @@ impl RdpServerDisplay for Display {
         });
         Ok(Box::new(DisplayUpdates {
             frames: Arc::clone(&self.frames),
-            size: self.size,
             pointer: self.pointer.clone(),
             sent_pointer: false,
-            sent_resize: false,
             egfx,
         }))
     }

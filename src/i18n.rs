@@ -120,6 +120,69 @@ impl Text {
             Lang::En => "Share the current Cutefish desktop".to_string(),
         }
     }
+
+    pub fn allow_connection(&self, label: &str) -> String {
+        match self.lang {
+            Lang::Zh => format!("允许连接（{label}）"),
+            Lang::En => format!("Allow connection ({label})"),
+        }
+    }
+
+    pub fn deny_connection(&self, label: &str) -> String {
+        match self.lang {
+            Lang::Zh => format!("拒绝连接（{label}）"),
+            Lang::En => format!("Deny connection ({label})"),
+        }
+    }
+
+    pub fn connection_approval(&self) -> String {
+        match self.lang {
+            Lang::Zh => "连接确认".to_string(),
+            Lang::En => "Connection approval".to_string(),
+        }
+    }
+
+    pub fn confirm_ask(&self) -> String {
+        match self.lang {
+            Lang::Zh => "每次确认".to_string(),
+            Lang::En => "Ask every time".to_string(),
+        }
+    }
+
+    pub fn confirm_auto(&self) -> String {
+        match self.lang {
+            Lang::Zh => "自动允许".to_string(),
+            Lang::En => "Allow automatically".to_string(),
+        }
+    }
+
+    pub fn notify_title(&self) -> String {
+        match self.lang {
+            Lang::Zh => "远程桌面连接请求".to_string(),
+            Lang::En => "Remote desktop connection request".to_string(),
+        }
+    }
+
+    pub fn notify_body(&self, label: &str) -> String {
+        match self.lang {
+            Lang::Zh => format!("来自 {label} 的连接正在等待确认"),
+            Lang::En => format!("A connection from {label} is waiting for approval"),
+        }
+    }
+
+    pub fn notify_allow(&self) -> String {
+        match self.lang {
+            Lang::Zh => "允许".to_string(),
+            Lang::En => "Allow".to_string(),
+        }
+    }
+
+    pub fn notify_deny(&self) -> String {
+        match self.lang {
+            Lang::Zh => "拒绝".to_string(),
+            Lang::En => "Deny".to_string(),
+        }
+    }
 }
 
 #[cfg(test)]

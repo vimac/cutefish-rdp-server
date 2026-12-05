@@ -8,6 +8,7 @@
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
 use ksni::{Handle, Icon, Status, Tray, TrayMethods};
 
+use crate::confirm::{ConfirmMode, PendingConnection};
 use crate::error::{Error, Result};
 use crate::i18n;
 use tokio::sync::mpsc::UnboundedSender;
@@ -20,6 +21,13 @@ pub enum TrayCommand {
     /// Switch the capture target monitor; the main loop stops the RDP
     /// listener, rebuilds the capture and updates the desktop size.
     SelectOutput(String),
+    /// Local decision on a pending connection, from the tray menu.
+    ConfirmConnection {
+        id: u64,
+        allow: bool,
+    },
+    /// Switch how incoming connections are approved.
+    SetConfirmMode(ConfirmMode),
 }
 
 /// One monitor entry in the tray menu: `name` identifies the command,
@@ -34,6 +42,11 @@ pub struct RdpTray {
     pub running: bool,
     pub active_monitor: String,
     pub monitors: Vec<MonitorEntry>,
+    /// How incoming connections are approved (menu checkmarks).
+    pub confirm_mode: ConfirmMode,
+    /// Connections waiting for a local decision, shown at the top of the
+    /// menu.
+    pub pending: Vec<PendingConnection>,
     pub text: i18n::Text,
     pub cmd_tx: UnboundedSender<TrayCommand>,
 }
@@ -44,11 +57,14 @@ pub async fn spawn_tray(
     cmd_tx: UnboundedSender<TrayCommand>,
     monitors: Vec<MonitorEntry>,
     active_monitor: String,
+    confirm_mode: ConfirmMode,
 ) -> Result<TrayHandle> {
     RdpTray {
         running: true,
         active_monitor,
         monitors,
+        confirm_mode,
+        pending: Vec::new(),
         text: i18n::Text::from_system(),
         cmd_tx,
     }
@@ -109,6 +125,36 @@ impl Tray for RdpTray {
             );
         }
         menu.push(MenuItem::Separator);
+        // Pending connections first: the user must see and decide on them.
+        for pending in &self.pending {
+            let label = pending.label.clone();
+            let id = pending.id;
+            menu.push(
+                StandardItem {
+                    label: self.text.allow_connection(&label),
+                    activate: Box::new(move |tray: &mut Self| {
+                        let _ = tray
+                            .cmd_tx
+                            .send(TrayCommand::ConfirmConnection { id, allow: true });
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            menu.push(
+                StandardItem {
+                    label: self.text.deny_connection(&label),
+                    activate: Box::new(move |tray: &mut Self| {
+                        let _ = tray
+                            .cmd_tx
+                            .send(TrayCommand::ConfirmConnection { id, allow: false });
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            menu.push(MenuItem::Separator);
+        }
         if !self.monitors.is_empty() {
             menu.push(
                 SubMenu {
@@ -134,6 +180,35 @@ impl Tray for RdpTray {
                 .into(),
             );
         }
+        menu.push(
+            SubMenu {
+                label: self.text.connection_approval(),
+                submenu: vec![
+                    MenuItem::Checkmark(CheckmarkItem {
+                        label: self.text.confirm_ask(),
+                        checked: self.confirm_mode == ConfirmMode::Ask,
+                        activate: Box::new(|tray: &mut Self| {
+                            let _ = tray
+                                .cmd_tx
+                                .send(TrayCommand::SetConfirmMode(ConfirmMode::Ask));
+                        }),
+                        ..Default::default()
+                    }),
+                    MenuItem::Checkmark(CheckmarkItem {
+                        label: self.text.confirm_auto(),
+                        checked: self.confirm_mode == ConfirmMode::Auto,
+                        activate: Box::new(|tray: &mut Self| {
+                            let _ = tray
+                                .cmd_tx
+                                .send(TrayCommand::SetConfirmMode(ConfirmMode::Auto));
+                        }),
+                        ..Default::default()
+                    }),
+                ],
+                ..Default::default()
+            }
+            .into(),
+        );
         menu.push(
             SubMenu {
                 label: self.text.about(),
