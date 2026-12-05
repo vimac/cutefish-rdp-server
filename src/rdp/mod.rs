@@ -6,6 +6,7 @@
 mod display;
 mod gfx;
 mod input;
+mod source;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -21,22 +22,31 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use self::gfx::{EventSender, GfxFactory};
 use self::input::InputHandler;
+use self::source::ApprovalSource;
 use crate::config::Config;
+use crate::confirm::ConfirmGate;
 use crate::error::{Error, Result};
 use crate::frame::FrameSlot;
 use crate::wayland::input::InputEvent;
 use display::Display;
 
-/// Build a not-yet-running RDP server. The caller owns the server, takes its
-/// [`RdpServer::handle`] and awaits `run()`; the tray start/stop depends on
-/// this separation.
-pub fn build(
+/// Build a not-yet-running RDP server and the TCP source that gates every
+/// incoming connection on local approval before any protocol bytes are read.
+/// The caller owns both, takes the server's handle, and awaits `serve(&mut source)`.
+pub async fn build(
     config: &Config,
     size: DesktopSize,
     pointer: RGBAPointer,
     input_tx: UnboundedSender<InputEvent>,
     frames: Arc<FrameSlot>,
-) -> Result<RdpServer> {
+    gate: Arc<ConfirmGate>,
+) -> Result<(RdpServer, ApprovalSource)> {
+    let source = ApprovalSource::bind(config.listen, Arc::clone(&gate))
+        .await
+        .map_err(|err| Error::System {
+            operation: "bind the RDP listener",
+            detail: err.to_string(),
+        })?;
     let (cert, key) = ensure_identity(config)?;
     let identity = TlsIdentityCtx::init_from_paths(&cert, &key).map_err(|err| Error::Tls {
         detail: err.to_string(),
@@ -77,7 +87,7 @@ pub fn build(
         username: config.username.clone(),
         password: config.password.clone(),
     })));
-    Ok(server)
+    Ok((server, source))
 }
 
 pub fn desktop_size(width: u16, height: u16) -> DesktopSize {

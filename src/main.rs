@@ -1,11 +1,13 @@
 //! cutefish-rdp-server: share the current physical Cutefish desktop over RDP.
 
 mod config;
+mod confirm;
 mod cursor;
 mod error;
 mod frame;
 mod i18n;
 mod logging;
+mod notify;
 mod rdp;
 mod tray;
 mod wayland;
@@ -14,6 +16,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use ironrdp::pdu::rdp::server_error_info::RdpSpecificCode;
+use ironrdp::server::ErrorInfo;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -23,6 +27,16 @@ use crate::frame::FrameSlot;
 use crate::wayland::capture::CaptureSession;
 use crate::wayland::input::InputEvent;
 use crate::wayland::{Desktop, Session};
+
+/// Worker → main loop: a monitor switch result, or a fatal capture failure.
+enum WorkerReport {
+    Size(SizeReport),
+    /// The capture worker gave up (the compositor rejected or timed out a
+    /// frame). The main loop must stop serving clients until capture is back.
+    Failed(String),
+    /// Capture was rebuilt after a failure; serving may resume.
+    Recovered,
+}
 
 /// Command received by the Wayland worker; capture switches are initiated
 /// from the tray.
@@ -36,10 +50,10 @@ type SizeReport = std::result::Result<(u16, u16), String>;
 
 fn wayland_worker(
     mut desktop: Desktop,
-    output: wayland_client::protocol::wl_output::WlOutput,
+    mut output: wayland_client::protocol::wl_output::WlOutput,
     mut input_rx: UnboundedReceiver<InputEvent>,
     mut control_rx: UnboundedReceiver<WorkerCommand>,
-    size_tx: UnboundedSender<SizeReport>,
+    report_tx: UnboundedSender<WorkerReport>,
     frames: Arc<FrameSlot>,
     max_fps: u8,
 ) {
@@ -48,9 +62,15 @@ fn wayland_worker(
         Ok(capture) => capture,
         Err(err) => {
             tracing::error!(error = %err, "cannot start capture session");
+            let _ = report_tx.send(WorkerReport::Failed(err.to_string()));
             return;
         }
     };
+    // Backoff for rebuilding a failed capture session. A transient compositor
+    // timeout must not permanently kill capture: GRD tears down the RDP
+    // session on a graphics failure, but a local session can simply rebuild
+    // the capture source and let the client reconnect.
+    let mut retry_backoff = Duration::from_millis(200);
     loop {
         while let Ok(command) = control_rx.try_recv() {
             match command {
@@ -64,14 +84,17 @@ fn wayland_worker(
                             height,
                             "capture switched to the selected output"
                         );
-                        if size_tx.send(Ok((width as u16, height as u16))).is_err() {
+                        if report_tx
+                            .send(WorkerReport::Size(Ok((width as u16, height as u16))))
+                            .is_err()
+                        {
                             tracing::error!("main loop is gone; stopping Wayland worker");
                             return;
                         }
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "cannot switch the captured output");
-                        let _ = size_tx.send(Err(err.to_string()));
+                        let _ = report_tx.send(WorkerReport::Size(Err(err.to_string())));
                     }
                 },
             }
@@ -83,10 +106,43 @@ fn wayland_worker(
         }
         let started = std::time::Instant::now();
         match capture.next_frame(&mut desktop) {
-            Ok(frame) => frames.publish(frame),
+            Ok(frame) => {
+                frames.publish(frame);
+                retry_backoff = Duration::from_millis(200);
+            }
             Err(err) => {
-                tracing::error!(error = %err, "screen capture failed; stopping Wayland worker");
-                return;
+                // Report the failure so the main loop stops serving clients
+                // (and tells the active client, like GRD's
+                // GRAPHICS_SUBSYSTEM_FAILED), then rebuild the capture source
+                // instead of leaving the server serving stale frames forever.
+                tracing::warn!(error = %err, "screen capture failed; rebuilding");
+                let _ = report_tx.send(WorkerReport::Failed(err.to_string()));
+                loop {
+                    thread::sleep(retry_backoff);
+                    // Keep honoring tray commands while capture is down.
+                    while let Ok(WorkerCommand::RecreateCapture(name)) = control_rx.try_recv() {
+                        match desktop.select_output(Some(&name)) {
+                            Ok((proxy, _)) => output = proxy,
+                            Err(err) => {
+                                let _ = report_tx.send(WorkerReport::Size(Err(err.to_string())));
+                            }
+                        }
+                    }
+                    match CaptureSession::new(&mut desktop, &output) {
+                        Ok(session) => {
+                            tracing::info!("capture session rebuilt after a failure");
+                            capture = session;
+                            retry_backoff = Duration::from_millis(200);
+                            let _ = report_tx.send(WorkerReport::Recovered);
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "cannot rebuild capture; retrying");
+                            retry_backoff = (retry_backoff * 2).min(Duration::from_secs(5));
+                        }
+                    }
+                }
+                continue;
             }
         }
         // Sleep only for the remainder of the target frame interval instead of
@@ -112,7 +168,7 @@ fn recreate_capture(desktop: &mut Desktop, name: &str) -> Result<(CaptureSession
 /// is treated as a failure and the service stays stopped.
 async fn wait_capture_rebuild(
     control_tx: &UnboundedSender<WorkerCommand>,
-    size_rx: &mut UnboundedReceiver<SizeReport>,
+    report_rx: &mut UnboundedReceiver<WorkerReport>,
     name: &str,
 ) -> Result<(u16, u16)> {
     control_tx
@@ -121,9 +177,13 @@ async fn wait_capture_rebuild(
             operation: "send capture switch to the Wayland worker",
             detail: "the worker is gone".to_string(),
         })?;
-    match tokio::time::timeout(Duration::from_secs(20), size_rx.recv()).await {
-        Ok(Some(Ok(size))) => Ok(size),
-        Ok(Some(Err(reason))) => Err(Error::Capture { reason }),
+    match tokio::time::timeout(Duration::from_secs(20), report_rx.recv()).await {
+        Ok(Some(WorkerReport::Size(Ok(size)))) => Ok(size),
+        Ok(Some(WorkerReport::Size(Err(reason)))) => Err(Error::Capture { reason }),
+        Ok(Some(WorkerReport::Failed(reason))) => Err(Error::Capture { reason }),
+        Ok(Some(WorkerReport::Recovered)) => Err(Error::Capture {
+            reason: "capture recovered while switching the monitor; retry".into(),
+        }),
         Ok(None) => Err(Error::System {
             operation: "wait for the capture rebuild",
             detail: "the Wayland worker is gone".to_string(),
@@ -246,7 +306,7 @@ async fn run() -> Result<()> {
 
     let (input_tx, input_rx) = unbounded_channel::<InputEvent>();
     let (control_tx, control_rx) = unbounded_channel::<WorkerCommand>();
-    let (size_tx, mut size_rx) = unbounded_channel::<SizeReport>();
+    let (report_tx, mut report_rx) = unbounded_channel::<WorkerReport>();
     let frames = Arc::new(FrameSlot::new());
     let worker_frames = Arc::clone(&frames);
     thread::Builder::new()
@@ -257,7 +317,7 @@ async fn run() -> Result<()> {
                 selected_proxy,
                 input_rx,
                 control_rx,
-                size_tx,
+                report_tx,
                 worker_frames,
                 max_fps,
             )
@@ -273,17 +333,65 @@ async fn run() -> Result<()> {
     // itself is !Send, so select between commands and run() in the current
     // task and rebuild the server from the same loop after a stop.
     let (cmd_tx, mut cmd_rx) = unbounded_channel::<tray::TrayCommand>();
-    let tray = tray::spawn_tray(cmd_tx, tray_monitors, active_monitor).await?;
+    // Connection confirmation: the accept handler waits on this gate in Ask
+    // mode; the notification and the tray resolve requests and can switch
+    // the mode at runtime.
+    let (gate, mut confirm_rx) = confirm::ConfirmGate::new(config.confirm);
+    // System notification for approval prompts; the tray is the fallback
+    // when no notification daemon is reachable.
+    let notifier = match notify::NotifyBridge::spawn(Arc::clone(&gate)).await {
+        Ok(bridge) => Some(bridge),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "no system notification support; approve connections from the tray menu"
+            );
+            None
+        }
+    };
+    let notify_text = i18n::Text::from_system();
+    let tray = tray::spawn_tray(cmd_tx, tray_monitors, active_monitor, config.confirm).await?;
     let mut running = true;
     let mut exiting = false;
     let mut pending_output: Option<String> = None;
+    // Set while capture is rebuilding; the listener stays stopped until
+    // `WorkerReport::Recovered` arrives.
+    let mut capture_down = false;
     loop {
         if !running {
             if exiting {
                 break;
             }
+            // While capture is down the listener must stay stopped: serving
+            // clients with no frames is exactly what made Windows App hang at
+            // "Configuring remote PC". Wait for the worker to recover, but
+            // keep the tray responsive (especially Exit).
+            if capture_down {
+                tokio::select! {
+                    Some(report) = report_rx.recv() => match report {
+                        WorkerReport::Recovered => {
+                            tracing::info!("capture recovered; restarting the RDP listener");
+                            capture_down = false;
+                            running = true;
+                        }
+                        WorkerReport::Failed(reason) => {
+                            tracing::warn!(reason = %reason, "capture still failing");
+                        }
+                        WorkerReport::Size(_) => {}
+                    },
+                    Some(command) = cmd_rx.recv() => match command {
+                        tray::TrayCommand::Exit => break,
+                        tray::TrayCommand::StopService => capture_down = false,
+                        tray::TrayCommand::StartService => {
+                            tracing::warn!("cannot start the service while capture is down");
+                        }
+                        _ => {}
+                    },
+                }
+                continue;
+            }
             if let Some(name) = pending_output.take() {
-                match wait_capture_rebuild(&control_tx, &mut size_rx, &name).await {
+                match wait_capture_rebuild(&control_tx, &mut report_rx, &name).await {
                     Ok((width, height)) => {
                         size = rdp::desktop_size(width, height);
                         tray.update(|tray: &mut tray::RdpTray| tray.active_monitor = name)
@@ -304,24 +412,36 @@ async fn run() -> Result<()> {
                 Some(tray::TrayCommand::SelectOutput(name)) => pending_output = Some(name),
                 Some(tray::TrayCommand::Exit) => break,
                 Some(tray::TrayCommand::StopService) => {}
+                Some(tray::TrayCommand::ConfirmConnection { id, allow }) => {
+                    gate.resolve(id, allow);
+                }
+                Some(tray::TrayCommand::SetConfirmMode(mode)) => {
+                    gate.set_mode(mode);
+                    tray.update(|tray: &mut tray::RdpTray| tray.confirm_mode = mode)
+                        .await;
+                    tracing::info!(mode = mode.as_str(), "connection approval mode changed");
+                }
                 None => break,
             }
             continue;
         }
-        let mut server = rdp::build(
+        let (mut server, mut source) = rdp::build(
             &config,
             size,
             pointer.clone(),
             input_tx.clone(),
             Arc::clone(&frames),
-        )?;
+            Arc::clone(&gate),
+        )
+        .await?;
         let handle = server.handle().clone();
+        let error_handle = server.error_info_disconnect_handle();
         tray.update(|tray: &mut tray::RdpTray| tray.running = true)
             .await;
         tracing::info!(listen = %config.listen, "RDP server listening");
         let run_result = loop {
             tokio::select! {
-                result = server.run() => break result,
+                result = server.serve(&mut source) => break result,
                 Some(command) = cmd_rx.recv() => match command {
                     tray::TrayCommand::StopService => {
                         if let Err(err) = handle.quit("service stopped from tray") {
@@ -340,12 +460,87 @@ async fn run() -> Result<()> {
                             tracing::warn!(error = %err, "cannot stop the RDP listener for the monitor switch");
                         }
                     }
+                    tray::TrayCommand::ConfirmConnection { id, allow } => {
+                        gate.resolve(id, allow);
+                    }
+                    tray::TrayCommand::SetConfirmMode(mode) => {
+                        gate.set_mode(mode);
+                        tray
+                            .update(|tray: &mut tray::RdpTray| tray.confirm_mode = mode)
+                            .await;
+                        tracing::info!(mode = mode.as_str(), "connection approval mode changed");
+                    }
                     tray::TrayCommand::StartService => {}
-                }
+                },
+                Some(event) = confirm_rx.recv() => match event {
+                    confirm::ConfirmEvent::Requested(pending) => {
+                        tracing::info!(
+                            label = %pending.label,
+                            "connection waiting for local approval"
+                        );
+                        tray.update(|tray: &mut tray::RdpTray| {
+                            if !tray.pending.iter().any(|p| p.id == pending.id) {
+                                tray.pending.push(pending.clone());
+                            }
+                        })
+                        .await;
+                        if let Some(notifier) = &notifier {
+                            if let Err(err) = notifier
+                                .show(pending.id, &pending.label, &notify_text)
+                                .await
+                            {
+                                tracing::warn!(
+                                    error = %err,
+                                    "cannot show the approval notification; use the tray menu"
+                                );
+                            }
+                        }
+                    }
+                    confirm::ConfirmEvent::Finished(id) => {
+                        tray.update(|tray: &mut tray::RdpTray| {
+                            tray.pending.retain(|pending| pending.id != id)
+                        })
+                        .await;
+                        if let Some(notifier) = &notifier {
+                            notifier.close_for(id).await;
+                        }
+                    }
+                },
+                Some(report) = report_rx.recv() => match report {
+                    // A capture failure must not leave clients staring at a
+                    // session with no frames. Tell the active client why
+                    // (GRD sends GRAPHICS_SUBSYSTEM_FAILED here) and stop the
+                    // listener until capture is rebuilt.
+                    WorkerReport::Failed(reason) => {
+                        tracing::warn!(reason = %reason, "capture failed; stopping the RDP listener");
+                        capture_down = true;
+                        if let Err(err) = error_handle.disconnect(ErrorInfo::RdpSpecificCode(
+                            RdpSpecificCode::GraphicsSubsystemFailed,
+                        )) {
+                            tracing::debug!(error = %err, "no active client to notify");
+                        }
+                        if let Err(err) = handle.quit("capture failed") {
+                            tracing::warn!(error = %err, "cannot stop the RDP listener");
+                        }
+                    }
+                    // The worker rebuilt capture while we were stopping; the
+                    // next loop iteration will re-bind with fresh frames.
+                    WorkerReport::Recovered => {
+                        capture_down = false;
+                    }
+                    WorkerReport::Size(_) => {
+                        tracing::warn!("unexpected capture size report while serving");
+                    }
+                },
             }
         };
         tray.update(|tray: &mut tray::RdpTray| tray.running = false)
             .await;
+        // The service is gone; any pending approval was dropped with its
+        // connection, so clear the tray and drain the gate events.
+        tray.update(|tray: &mut tray::RdpTray| tray.pending.clear())
+            .await;
+        while confirm_rx.try_recv().is_ok() {}
         running = false;
         match run_result {
             Ok(()) => tracing::info!("RDP server stopped by user"),

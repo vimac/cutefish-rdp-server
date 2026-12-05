@@ -36,6 +36,12 @@
 5. **安全边界**：
    - RDP 监听默认只绑定 `127.0.0.1`，显式配置后才监听 LAN。
    - 永远要求密码或系统用户认证；禁止无认证监听。
+   - 客户端接入默认需要本机确认（`CUTEFISH_RDP_CONFIRM=ask`）：确认点在
+     TCP accept 之后、任何 RDP 协议字节之前（自定义 ConnectionSource），
+     客户端停在 connecting 阶段、不触发握手超时；系统通知与托盘菜单都可
+     决定；5 分钟滑动超时，重试连接复用同一决策并刷新倒计时。
+     `auto` 模式只跳过确认，凭据校验永不跳过。确认模式切换不得影响进行中
+     的决策与已建立的会话。
    - 输入注入只通过 `cutefish_computer_control_v1`，由合成器授权；绝不直接写 `/dev/uinput`。
    - 免弹窗必须走合成器自己的 RememberedApps 机制：用 `tools/launcher.c` 作为稳定父进程，
      并把它的路径/文件签名预写进 `compositor.conf`。这是用户显式配置的可信会话，
@@ -75,6 +81,22 @@ RDP client (mstsc / Microsoft RD / FreeRDP)
 美术资源复制进仓库）；解析结果作为领域类型交给 rdp/。
 
 clipboard/（规划中，wayland/clipboard/）：wlr-data-control-v1 ↔ RDP CLIPRDR
+捕获失败状态流转：wayland worker 捕获失败后上报 WorkerReport::Failed 并
+退避重建 CaptureSession（不永久退出）；主循环收到 Failed 时用 IronRDP 的
+error_info_disconnect（GRAPHICS_SUBSYSTEM_FAILED，等同 GRD 的做法）通知
+已连接客户端并停服，收到 Recovered 后自动恢复监听。绝不在没有帧的情况下
+继续服务客户端。
+confirm.rs：连接确认门。每个待决连接用 tokio oneshot 异步等待本机决定；
+重试连接复用同一决策并刷新滑动超时，不叠加提示；模式切换只影响
+之后的连接（Ask：系统通知 + 托盘确认，5 分钟滑动超时；Auto：直接放行）。
+source.rs：自定义 ConnectionSource：TCP accept 后先经确认门，再交给
+IronRDP；accept 不等待确认（取消安全），已批准的 socket 放共享队列。
+确认发生在任何 RDP 协议字节之前，客户端停在 connecting 阶段、不会因
+握手超时而断开。TCP accept 后 peek X.224 Connection Request：只有请求
+HYBRID/HYBRID_EX 的真实会话才弹确认；SSL-only 的探测连接（Windows App
+先发一条测端口）静默丢弃，避免"弹两次 + 探测连接握手失败"。
+notify.rs：org.freedesktop.Notifications 通知桥，弹出带允许/拒绝按钮的确认
+通知，ActionInvoked 回灌确认门；通知守护不可用时托盘兜底。
 tray/（src/tray.rs）：托盘图标（StatusNotifierItem），提供服务启动/停止与退出
 frame.rs：只保留最新帧的槽位，Wayland worker 与 RDP 层共享
 ```
@@ -91,6 +113,8 @@ Wayland 相关类型不得出现在 `rdp/` 的公开 API 中。
 | `src/cursor.rs` | 启动时读取系统 Xcursor 主题并生成 RDP 指针领域类型 | `std::fs`, `ironrdp-server` 的指针类型 | Wayland API、RDP 会话状态 |
 | `src/tray.rs` | 通过 StatusNotifierItem 暴露托盘图标和服务控制命令 | `ksni`（SNI D-Bus 客户端）、`tokio` | Wayland API、RDP 协议细节 |
 | `src/i18n.rs` | 按系统 locale（LC_ALL → LC_MESSAGES → LANG）选择中英界面文本 | `std::env` | 直接硬编码界面字符串 |
+| `src/confirm.rs` | 连接确认门：连接绑定阶段异步等待本机决定，通知/托盘解析请求，模式可运行时切换且不影响进行中的决策 | `std::sync`, `tokio::mpsc/oneshot/time` | 直接操作托盘或 RDP 类型 |
+| `src/notify.rs` | org.freedesktop.Notifications 通知桥：弹出确认通知并把按钮选择回灌确认门 | `zbus`, `futures-util` | 直接操作确认门之外的 tray 状态 |
 | `src/wayland/` | 连接 compositor、枚举 global 与全部 wl_output、按名称/序号选择捕获目标（`mod.rs`）；`protocol.rs` 为私有协议 codegen；`capture/`、`input/`、`clipboard/` 为各领域子模块 | `wayland-client`, `protocols/` | RDP 类型 |
 | `src/config.rs` | 解析并校验配置；缺项即报错 | `serde` | 默认值掩盖错误 |
 | `src/error.rs` | 统一错误类型与上下文 | `thiserror` | 字符串裸 `Err` |
@@ -136,7 +160,7 @@ Wayland 相关类型不得出现在 `rdp/` 的公开 API 中。
 ## 8. 路线图
 
 已完成：Wayland 捕获、EGFX/NSCodec 图形、输入注入、系统指针、
-显示器枚举与切换、托盘、i18n。
+显示器枚举与切换、托盘、i18n、连接确认。
 
 计划中：剪贴板同步（CLIPRDR ↔ data-control）、systemd user 单元、
 damage tracking、DMA-BUF、多显示器拼接、动态分辨率。

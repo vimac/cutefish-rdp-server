@@ -44,6 +44,7 @@ cutefish-rdp-server
 | `CUTEFISH_RDP_CERT_DIR` | Directory for the self-signed certificate; the key is written with mode `0600`. |
 | `CUTEFISH_RDP_MAX_FPS` | Capture frame rate cap, 1–60, default 10. |
 | `CUTEFISH_RDP_OUTPUT` | Monitor to capture: a `wl_output` name such as `HDMI-A-1`, or a 1-based index. |
+| `CUTEFISH_RDP_CONFIRM` | Connection approval mode, `ask` (default) or `auto`. In `ask` mode every incoming connection waits — before any RDP protocol data is exchanged — for a local decision shown as a desktop notification (with Allow/Deny buttons) and in the tray menu. The client simply stays at the connecting stage; unanswered connections are rejected after 5 minutes, and client retries refresh that window instead of raising new prompts. Switchable at runtime from the tray. |
 | `CUTEFISH_RDP_LOG` | `tracing` filter, default `info`. |
 
 A tray icon (StatusNotifierItem) lets you start/stop the service and switch
