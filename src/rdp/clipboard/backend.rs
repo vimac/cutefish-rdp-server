@@ -70,6 +70,38 @@ impl ClipboardBackend {
             }
         });
     }
+
+    /// Re-advertise whenever the local clipboard changes. Without this the
+    /// client never learns about a new local copy until it tries a paste of
+    /// formats from an old advertisement.
+    fn watch_local_changes(&self) {
+        let events = Arc::clone(&self.events);
+        let mut rx = self.client.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(crate::clipboard::bridge::Event::LocalCopy(selection)) => {
+                        let formats = mime::rdp_formats_for(&selection.formats);
+                        if formats.is_empty() {
+                            continue; // file-only selections need the file phase
+                        }
+                        tracing::info!(
+                            count = formats.len(),
+                            "local clipboard changed; re-advertising"
+                        );
+                        if let Some(tx) = events.get() {
+                            let _ = tx.send(ServerEvent::Clipboard(
+                                ClipboardMessage::SendInitiateCopy(formats),
+                            ));
+                        }
+                    }
+                    Ok(crate::clipboard::bridge::Event::Cleared) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
 }
 
 impl CliprdrBackend for ClipboardBackend {
@@ -85,6 +117,7 @@ impl CliprdrBackend for ClipboardBackend {
     fn on_ready(&mut self) {
         tracing::info!("CLIPRDR channel ready; advertising local clipboard");
         self.advertise_local();
+        self.watch_local_changes();
     }
 
     fn on_request_format_list(&mut self) {}

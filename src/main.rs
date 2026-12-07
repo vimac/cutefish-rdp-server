@@ -248,7 +248,7 @@ async fn run() -> Result<()> {
     // Clipboard runs on its own Wayland connection/thread: wl_display is not
     // Send and the capture worker must keep its tight frame loop. Fails
     // explicitly if the compositor does not allow us to manage the clipboard.
-    let (_clipboard_worker, mut clipboard_events, clipboard_client) =
+    let (_clipboard_worker, clipboard_client) =
         wayland::clipboard::ClipboardWorker::start(&session)?;
 
     let (input_tx, input_rx) = unbounded_channel::<InputEvent>();
@@ -349,11 +349,6 @@ async fn run() -> Result<()> {
                         }
                     }
                     tray::TrayCommand::StartService => {}
-                },
-                Some(event) = clipboard_events.recv() => {
-                    // P0: local changes are read on demand by the RDP client;
-                    // active re-advertisement lands with the file phase.
-                    tracing::debug!(?event, "local clipboard selection changed");
                 },
             }
         };
