@@ -74,7 +74,9 @@ RDP client (mstsc / Microsoft RD / FreeRDP)
 系统指针位图在启动时从已安装的 Xcursor 主题读取（不把第三方受许可证约束的
 美术资源复制进仓库）；解析结果作为领域类型交给 rdp/。
 
-clipboard/（规划中，wayland/clipboard/）：wlr-data-control-v1 ↔ RDP CLIPRDR
+clipboard/（src/clipboard/）：剪贴板领域类型、MIME ↔ RDP 格式 adapter、两侧 bridge
+rdp/clipboard/：CLIPRDR backend + factory（实现 IronRDP CliprdrBackend）
+wayland/clipboard/：wlr-data-control-v1 客户端（独立线程，wl_display 不跨线程）
 tray/（src/tray.rs）：托盘图标（StatusNotifierItem），提供服务启动/停止与退出
 frame.rs：只保留最新帧的槽位，Wayland worker 与 RDP 层共享
 ```
@@ -86,7 +88,8 @@ Wayland 相关类型不得出现在 `rdp/` 的公开 API 中。
 
 | 目录 | 唯一职责 | 允许依赖 | 禁止 |
 |---|---|---|---|
-| `src/rdp/` | RDP 连接、认证、图形更新、输入事件接收（`mod.rs` 服务器构建与凭据，`display.rs` 显示更新，`gfx.rs` EGFX 编码与推流，`input.rs` 输入翻译） | `ironrdp-server`, `wayland::capture`, `wayland::input`, `frame`, `cursor` 的领域类型 | Wayland API、D-Bus、直接文件 I/O |
+| `src/rdp/` | RDP 连接、认证、图形更新、输入与剪贴板事件接收（`mod.rs` 服务器构建与凭据，`display.rs` 显示更新，`gfx.rs` EGFX 编码与推流，`input.rs` 输入翻译，`clipboard/` CLIPRDR backend+factory） | `ironrdp-server`, `ironrdp-cliprdr`, `ironrdp-cliprdr-format`, `wayland::capture`, `wayland::input`, `clipboard` 的领域类型, `frame`, `cursor` | Wayland API、D-Bus、直接文件 I/O |
+| `src/clipboard/` | 剪贴板领域类型（`clipboard.rs`），MIME ↔ RDP 格式的唯一映射表与 adapter（`mime.rs`），RDP backend ↔ Wayland worker 的领域桥（`bridge.rs`） | `ironrdp-cliprdr` 的类型, `tokio` | Wayland API、IronRDP 会话状态 |
 | `src/frame.rs` | 只保留最新帧的 `FrameSlot`，Wayland worker 与 RDP 层的桥接 | `wayland::capture`, `tokio` | Wayland API、RDP 类型 |
 | `src/cursor.rs` | 启动时读取系统 Xcursor 主题并生成 RDP 指针领域类型 | `std::fs`, `ironrdp-server` 的指针类型 | Wayland API、RDP 会话状态 |
 | `src/tray.rs` | 通过 StatusNotifierItem 暴露托盘图标和服务控制命令 | `ksni`（SNI D-Bus 客户端）、`tokio` | Wayland API、RDP 协议细节 |

@@ -16,6 +16,11 @@ ironrdp-server = { git = "https://github.com/Devolutions/IronRDP.git", rev = "1e
 ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP.git", rev = "1e2c37e652ac1bdebcf7522fe31eaad7938e06b7", features = ["openh264-bundled"] }
 ironrdp-dvc = { git = "https://github.com/Devolutions/IronRDP.git", rev = "1e2c37e652ac1bdebcf7522fe31eaad7938e06b7" }
 ironrdp-svc = { git = "https://github.com/Devolutions/IronRDP.git", rev = "1e2c37e652ac1bdebcf7522fe31eaad7938e06b7" }
+# CLIPRDR protocol state machine + format conversion (PNG <-> DIB, HTML).
+# Same pinned rev as the rest of IronRDP; the clipboard backend itself is ours.
+ironrdp-cliprdr = { git = "https://github.com/Devolutions/IronRDP.git", rev = "1e2c37e652ac1bdebcf7522fe31eaad7938e06b7" }
+ironrdp-cliprdr-format = { git = "https://github.com/Devolutions/IronRDP.git", rev = "1e2c37e652ac1bdebcf7522fe31eaad7938e06b7" }
+ironrdp-core = { git = "https://github.com/Devolutions/IronRDP.git", rev = "1e2c37e652ac1bdebcf7522fe31eaad7938e06b7" }
 ksni = "0.3"
 async-trait = "0.1"
 bitflags = "2"
@@ -29,6 +34,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wayland-backend = "0.3"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-scanner = "0.31"
 
 [profile.release]

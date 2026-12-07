@@ -58,6 +58,12 @@ pub enum Error {
 
     #[error("tracing subscriber could not be installed: {reason}")]
     Logging { reason: String },
+
+    #[error("clipboard {operation} failed: {reason}")]
+    Clipboard {
+        operation: &'static str,
+        reason: String,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
