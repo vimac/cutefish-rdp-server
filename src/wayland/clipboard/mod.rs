@@ -28,17 +28,28 @@ impl ClipboardWorker {
     /// event loop. Fails explicitly if the data-control global is not
     /// available (the executable is not on the compositor's clipboard
     /// allowlist).
-    pub fn start(session: &Session) -> Result<(Self, mpsc::UnboundedReceiver<Event>, Client)> {
+    pub fn start(session: &Session) -> Result<(Self, Client)> {
         let (command_tx, command_rx) = mpsc::unbounded_channel::<Command>();
-        let (event_tx, event_rx) = mpsc::unbounded_channel::<Event>();
+        let (worker_event_tx, mut worker_event_rx) = mpsc::unbounded_channel::<Event>();
+        let (event_tx, _event_rx) = tokio::sync::broadcast::channel(16);
+
+        // Fan the worker's events out to every RDP session that subscribed.
+        let broadcaster = event_tx.clone();
+        tokio::spawn(async move {
+            while let Some(event) = worker_event_rx.recv().await {
+                let _ = broadcaster.send(event);
+            }
+        });
 
         let session = session.clone();
         let thread = std::thread::Builder::new()
             .name("clipboard".to_string())
-            .spawn(move || match worker::run(session, command_rx, event_tx) {
-                Ok(()) => tracing::info!("clipboard worker stopped"),
-                Err(err) => tracing::error!(error = %err, "clipboard worker exited"),
-            })
+            .spawn(
+                move || match worker::run(session, command_rx, worker_event_tx) {
+                    Ok(()) => tracing::info!("clipboard worker stopped"),
+                    Err(err) => tracing::error!(error = %err, "clipboard worker exited"),
+                },
+            )
             .map_err(|err| Error::Clipboard {
                 operation: "spawn the clipboard worker thread",
                 reason: err.to_string(),
@@ -49,8 +60,7 @@ impl ClipboardWorker {
                 commands: command_tx.clone(),
                 thread: Some(thread),
             },
-            event_rx,
-            Client::new(command_tx.clone()),
+            Client::new(command_tx, event_tx),
         ))
     }
 }

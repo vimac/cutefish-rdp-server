@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::{DataRequest, DataResponse, Selection};
 
@@ -50,11 +50,18 @@ pub enum Event {
 #[derive(Debug, Clone)]
 pub struct Client {
     commands: mpsc::UnboundedSender<Command>,
+    events: broadcast::Sender<Event>,
 }
 
 impl Client {
-    pub fn new(commands: mpsc::UnboundedSender<Command>) -> Self {
-        Self { commands }
+    pub fn new(commands: mpsc::UnboundedSender<Command>, events: broadcast::Sender<Event>) -> Self {
+        Self { commands, events }
+    }
+
+    /// Subscribe to local clipboard changes. Each RDP session subscribes
+    /// separately so it can re-advertise when the local selection changes.
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
     }
 
     async fn call<T>(&self, build: impl FnOnce(oneshot::Sender<T>) -> Command) -> Option<T> {
@@ -101,7 +108,8 @@ mod tests {
     #[tokio::test]
     async fn client_reads_from_worker() {
         let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
-        let client = Client::new(tx);
+        let (event_tx, _event_rx) = broadcast::channel(16);
+        let client = Client::new(tx, event_tx);
         let worker = tokio::spawn(async move {
             while let Some(command) = rx.recv().await {
                 match command {
@@ -133,7 +141,8 @@ mod tests {
     #[tokio::test]
     async fn client_returns_none_when_worker_is_gone() {
         let (tx, rx) = mpsc::unbounded_channel::<Command>();
-        let client = Client::new(tx);
+        let (event_tx, _event_rx) = broadcast::channel(16);
+        let client = Client::new(tx, event_tx);
         drop(rx); // worker gone
         assert!(client.read("text/plain").await.is_none());
         assert!(client.current().await.is_none());

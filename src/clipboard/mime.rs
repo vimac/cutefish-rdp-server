@@ -93,17 +93,15 @@ pub fn rdp_formats_for(formats: &[String]) -> Vec<ClipboardFormat> {
     let has = |name: &str| formats.iter().any(|m| m == name);
     let has_family = |family: &str| formats.iter().any(|m| mime_family(m) == Some(family));
 
-    if formats.iter().any(|m| m == URI_LIST || m == GNOME_COPIED) {
-        // IronRDP's file state machine recognises FileGroupDescriptorW by
-        // name; the concrete id is ours to choose.
-        result.push(
-            ClipboardFormat::new(FILE_DESCRIPTOR_ID).with_name(ClipboardFormatName::FILE_LIST),
-        );
-        result.push(
-            ClipboardFormat::new(DROP_EFFECT_ID)
-                .with_name(ClipboardFormatName::PREFERRED_DROP_EFFECT),
-        );
-    } else {
+    // File clipboard transfer is not implemented yet. Advertising
+    // FileGroupDescriptorW without the matching capabilities and content
+    // handlers would make clients request data we cannot supply.
+    let has_files = formats.iter().any(|m| m == URI_LIST || m == GNOME_COPIED);
+    if has_files {
+        // TODO(file phase): advertise FILE_DESCRIPTOR + DROP_EFFECT here.
+        return result;
+    }
+    {
         if has_family(TEXT_PLAIN) || has(UTF8_STRING) || has(STRING) || has(TEXT) {
             result.push(ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT));
         }
@@ -193,11 +191,11 @@ mod tests {
     }
 
     #[test]
-    fn file_selection_maps_to_file_descriptor() {
+    fn file_selection_is_not_advertised_in_p0() {
+        // File transfer needs FileContents handlers; advertising the format
+        // without them would make clients request data we cannot serve.
         let formats = rdp_formats_for(&fmt(&[URI_LIST, CUTEFISH_MARKER]));
-        assert_eq!(formats.len(), 2);
-        assert_eq!(formats[0].id, FILE_DESCRIPTOR_ID);
-        assert_eq!(formats[1].id, DROP_EFFECT_ID);
+        assert!(formats.is_empty());
     }
 
     #[test]

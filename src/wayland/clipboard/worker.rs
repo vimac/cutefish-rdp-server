@@ -26,6 +26,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Wayland protocol state owned entirely by the worker thread.
 pub struct State {
+    /// Data device used to publish our own selection to the compositor.
+    device: Option<ZwlrDataControlDeviceV1>,
     remote: RemoteSelection,
     /// A source we published; kept alive until the compositor cancels it.
     published: Option<PublishedSource>,
@@ -67,17 +69,17 @@ pub fn run(
         })?;
 
     let mut state = State {
+        device: None,
         remote: RemoteSelection::default(),
         published: None,
     };
-    let device = bind_device(&manager, &seat, &qh)?;
+    state.device = Some(bind_device(&manager, &seat, &qh)?);
     // Initial roundtrip delivers the current selection offer.
     queue.roundtrip(&mut state).map_err(|err| Error::Protocol {
         component: "clipboard initial roundtrip",
         detail: err.to_string(),
     })?;
     publish_snapshot(&state, &events);
-    drop(device);
 
     loop {
         // Handle all pending commands first (non-blocking).
@@ -205,6 +207,11 @@ fn publish(
         }
         source.offer(mime.clone());
     }
+    let device = state.device.as_ref().ok_or_else(|| Error::Clipboard {
+        operation: "publish local clipboard",
+        reason: "the data device is not bound".into(),
+    })?;
+    device.set_selection(Some(&source));
     // Cutefish's clipboard service takes over the selection right away; we
     // keep the source until `cancelled` so pending `send` callbacks are served.
     state.published = Some(PublishedSource { source, selection });
@@ -277,6 +284,13 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for State {
             _ => {}
         }
     }
+
+    // `data_offer` (opcode 0) creates a new offer proxy. wayland-client
+    // requires the child's user data type to be declared, otherwise it
+    // panics while dispatching the event.
+    wayland_client::event_created_child!(State, ZwlrDataControlDeviceV1, [
+        0 => (ZwlrDataControlOfferV1, ()),
+    ]);
 }
 
 impl Dispatch<ZwlrDataControlOfferV1, ()> for State {
