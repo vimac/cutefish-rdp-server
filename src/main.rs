@@ -1,5 +1,6 @@
 //! cutefish-rdp-server: share the current physical Cutefish desktop over RDP.
 
+mod clipboard;
 mod config;
 mod cursor;
 mod error;
@@ -244,6 +245,12 @@ async fn run() -> Result<()> {
         selected_output.name.clone()
     };
 
+    // Clipboard runs on its own Wayland connection/thread: wl_display is not
+    // Send and the capture worker must keep its tight frame loop. Fails
+    // explicitly if the compositor does not allow us to manage the clipboard.
+    let (_clipboard_worker, mut clipboard_events, clipboard_client) =
+        wayland::clipboard::ClipboardWorker::start(&session)?;
+
     let (input_tx, input_rx) = unbounded_channel::<InputEvent>();
     let (control_tx, control_rx) = unbounded_channel::<WorkerCommand>();
     let (size_tx, mut size_rx) = unbounded_channel::<SizeReport>();
@@ -314,6 +321,7 @@ async fn run() -> Result<()> {
             pointer.clone(),
             input_tx.clone(),
             Arc::clone(&frames),
+            clipboard_client.clone(),
         )?;
         let handle = server.handle().clone();
         tray.update(|tray: &mut tray::RdpTray| tray.running = true)
@@ -341,7 +349,12 @@ async fn run() -> Result<()> {
                         }
                     }
                     tray::TrayCommand::StartService => {}
-                }
+                },
+                Some(event) = clipboard_events.recv() => {
+                    // P0: local changes are read on demand by the RDP client;
+                    // active re-advertisement lands with the file phase.
+                    tracing::debug!(?event, "local clipboard selection changed");
+                },
             }
         };
         tray.update(|tray: &mut tray::RdpTray| tray.running = false)

@@ -3,6 +3,7 @@
 //! This layer never touches Wayland. It exchanges domain types with the
 //! capture/input threads over channels.
 
+mod clipboard;
 mod display;
 mod gfx;
 mod input;
@@ -19,8 +20,10 @@ use ironrdp::server::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
+use self::clipboard::ClipboardFactory;
 use self::gfx::{EventSender, GfxFactory};
 use self::input::InputHandler;
+use crate::clipboard::bridge::Client;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::frame::FrameSlot;
@@ -36,6 +39,7 @@ pub fn build(
     pointer: RGBAPointer,
     input_tx: UnboundedSender<InputEvent>,
     frames: Arc<FrameSlot>,
+    clipboard: Client,
 ) -> Result<RdpServer> {
     let (cert, key) = ensure_identity(config)?;
     let identity = TlsIdentityCtx::init_from_paths(&cert, &key).map_err(|err| Error::Tls {
@@ -59,6 +63,7 @@ pub fn build(
         .with_input_handler(InputHandler { tx: input_tx })
         .with_display_handler(display)
         .with_gfx_factory(Some(Box::new(GfxFactory { sender: gfx_sender })))
+        .with_cliprdr_factory(Some(Box::new(ClipboardFactory::new(clipboard))))
         // Windows App requires the server to advertise NSCodec; offering only
         // RemoteFX/QOI fails PopulateCacCodecCaps and renders a black screen.
         // Frames are sent as plain bitmap updates.

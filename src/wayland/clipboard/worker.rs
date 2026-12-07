@@ -1,0 +1,339 @@
+//! The clipboard worker's Wayland event loop. One OS thread, one wl_display.
+
+use std::os::fd::AsRawFd;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::protocol::wl_registry::WlRegistry;
+use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_protocols_wlr::data_control::v1::client::{
+    zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
+    zwlr_data_control_manager_v1::{self, ZwlrDataControlManagerV1},
+    zwlr_data_control_offer_v1::{self, ZwlrDataControlOfferV1},
+    zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
+};
+
+use crate::clipboard::bridge::{Command, Event};
+use crate::clipboard::Selection;
+use crate::error::{Error, Result};
+use crate::wayland::Session;
+
+use super::selection::{bind_device, read_request, selection_from_formats, RemoteSelection};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Wayland protocol state owned entirely by the worker thread.
+pub struct State {
+    remote: RemoteSelection,
+    /// A source we published; kept alive until the compositor cancels it.
+    published: Option<PublishedSource>,
+}
+
+struct PublishedSource {
+    source: ZwlrDataControlSourceV1,
+    selection: Selection,
+}
+
+/// Run the worker until the command channel closes.
+pub fn run(
+    session: Session,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    events: mpsc::UnboundedSender<Event>,
+) -> Result<()> {
+    let connection = Connection::connect_to_env().map_err(|_| Error::DisplayUnavailable {
+        display: session.display.clone(),
+        runtime: session.runtime_dir.join(&session.display),
+    })?;
+    let (globals, mut queue) =
+        registry_queue_init::<State>(&connection).map_err(|err| Error::Protocol {
+            component: "clipboard registry",
+            detail: err.to_string(),
+        })?;
+    let qh = queue.handle();
+
+    let manager = globals
+        .bind::<ZwlrDataControlManagerV1, _, _>(&qh, 1..=2, ())
+        .map_err(|_| Error::MissingGlobal {
+            global: "zwlr_data_control_manager_v1",
+            display: session.display.clone(),
+        })?;
+    let seat = globals
+        .bind::<WlSeat, _, _>(&qh, 1..=8, ())
+        .map_err(|_| Error::MissingGlobal {
+            global: "wl_seat",
+            display: session.display.clone(),
+        })?;
+
+    let mut state = State {
+        remote: RemoteSelection::default(),
+        published: None,
+    };
+    let device = bind_device(&manager, &seat, &qh)?;
+    // Initial roundtrip delivers the current selection offer.
+    queue.roundtrip(&mut state).map_err(|err| Error::Protocol {
+        component: "clipboard initial roundtrip",
+        detail: err.to_string(),
+    })?;
+    publish_snapshot(&state, &events);
+    drop(device);
+
+    loop {
+        // Handle all pending commands first (non-blocking).
+        let mut stopping = false;
+        while let Ok(command) = commands.try_recv() {
+            if matches!(command, Command::Stop) {
+                stopping = true;
+            }
+            handle_command(command, &mut state, &qh, &manager, &events);
+        }
+        if stopping {
+            break;
+        }
+
+        // Pump Wayland events with a short timeout so commands stay responsive.
+        queue
+            .dispatch_pending(&mut state)
+            .map_err(|err| Error::Protocol {
+                component: "clipboard dispatch",
+                detail: err.to_string(),
+            })?;
+        queue.flush().map_err(|err| Error::Protocol {
+            component: "clipboard flush",
+            detail: err.to_string(),
+        })?;
+
+        let Some(guard) = queue.prepare_read() else {
+            if commands.is_closed() {
+                break;
+            }
+            std::thread::sleep(POLL_INTERVAL);
+            continue;
+        };
+        let mut pollfd = libc::pollfd {
+            fd: guard.connection_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pollfd is valid for the call; fd is our own connection.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, POLL_INTERVAL.as_millis() as i32) };
+        if ready > 0 {
+            if let Err(err) = guard.read() {
+                match err {
+                    wayland_client::backend::WaylandError::Io(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    other => {
+                        return Err(Error::Protocol {
+                            component: "clipboard read",
+                            detail: other.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        if commands.is_closed() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn publish_snapshot(state: &State, events: &mpsc::UnboundedSender<Event>) {
+    if state.remote.formats.is_empty() {
+        let _ = events.send(Event::Cleared);
+    } else {
+        let _ = events.send(Event::LocalCopy(selection_from_formats(
+            state.remote.formats.clone(),
+        )));
+    }
+}
+
+fn handle_command(
+    command: Command,
+    state: &mut State,
+    qh: &QueueHandle<State>,
+    manager: &ZwlrDataControlManagerV1,
+    events: &mpsc::UnboundedSender<Event>,
+) {
+    match command {
+        Command::Stop => {}
+        Command::Current { reply } => {
+            let snapshot = if state.remote.formats.is_empty() {
+                None
+            } else {
+                Some(selection_from_formats(state.remote.formats.clone()))
+            };
+            let _ = reply.send(snapshot);
+        }
+        Command::Read { request, reply } => {
+            let result = read_request(&state.remote, &request);
+            let _ = reply.send(result.ok());
+        }
+        Command::Publish { selection, reply } => {
+            match publish(selection, manager, qh, state) {
+                Ok(()) => {
+                    let _ = reply.send(true);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "cannot publish clipboard selection");
+                    let _ = reply.send(false);
+                }
+            }
+            let _ = events; // events are produced by Dispatch callbacks
+        }
+    }
+}
+
+fn publish(
+    selection: Selection,
+    manager: &ZwlrDataControlManagerV1,
+    qh: &QueueHandle<State>,
+    state: &mut State,
+) -> Result<()> {
+    if selection.formats.is_empty() {
+        return Err(Error::Clipboard {
+            operation: "publish local clipboard",
+            reason: "a selection must advertise at least one MIME type".into(),
+        });
+    }
+    let source = manager.create_data_source(qh, ());
+    // Advertise every MIME before set_selection (Cutefish rejects later offers).
+    for mime in &selection.formats {
+        if crate::clipboard::mime::is_internal(mime) {
+            continue;
+        }
+        source.offer(mime.clone());
+    }
+    // Cutefish's clipboard service takes over the selection right away; we
+    // keep the source until `cancelled` so pending `send` callbacks are served.
+    state.published = Some(PublishedSource { source, selection });
+    Ok(())
+}
+
+// --- Wayland Dispatch implementations -------------------------------------
+
+impl Dispatch<WlRegistry, GlobalListContents> for State {
+    fn event(
+        _: &mut Self,
+        _: &WlRegistry,
+        _: wayland_client::protocol::wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlSeat, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &WlSeat,
+        _: wayland_client::protocol::wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwlrDataControlManagerV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ZwlrDataControlManagerV1,
+        _: zwlr_data_control_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwlrDataControlDeviceV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrDataControlDeviceV1,
+        event: zwlr_data_control_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_data_control_device_v1::Event::DataOffer { id } => {
+                state.remote.generation += 1;
+                state.remote.offer = Some(id);
+                state.remote.formats.clear();
+            }
+            zwlr_data_control_device_v1::Event::Selection { id } => {
+                if id.is_none() {
+                    state.remote.offer = None;
+                    state.remote.formats.clear();
+                }
+            }
+            zwlr_data_control_device_v1::Event::Finished => {
+                state.remote.offer = None;
+                state.remote.formats.clear();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrDataControlOfferV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrDataControlOfferV1,
+        event: zwlr_data_control_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event {
+            state.remote.formats.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<ZwlrDataControlSourceV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        source: &ZwlrDataControlSourceV1,
+        event: zwlr_data_control_source_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
+                let data = state.published.as_ref().and_then(|p| {
+                    if p.source == *source && p.selection.formats.contains(&mime_type) {
+                        crate::clipboard::adapter::local_data(&p.selection.kind, &mime_type).ok()
+                    } else {
+                        None
+                    }
+                });
+                // SAFETY: fd is a fresh write end supplied by the compositor;
+                // writing then dropping closes it, which signals completion.
+                use std::io::Write;
+                use std::os::fd::FromRawFd;
+                let mut file = unsafe { std::fs::File::from_raw_fd(fd.as_raw_fd()) };
+                if let Some(response) = data {
+                    let _ = file.write_all(&response.data);
+                }
+            }
+            zwlr_data_control_source_v1::Event::Cancelled => {
+                // Cutefish's clipboard service takes over immediately after a
+                // selection is set; cancellation is expected, not an error.
+                if state
+                    .published
+                    .as_ref()
+                    .map(|p| p.source == *source)
+                    .unwrap_or(false)
+                {
+                    state.published = None;
+                }
+            }
+            _ => {}
+        }
+    }
+}
