@@ -16,13 +16,22 @@ use wayland_protocols_wlr::data_control::v1::client::{
 };
 
 use crate::clipboard::bridge::{Command, Event};
-use crate::clipboard::Selection;
+use crate::clipboard::{DataResponse, Selection};
 use crate::error::{Error, Result};
 use crate::wayland::Session;
 
-use super::selection::{bind_device, read_request, selection_from_formats, RemoteSelection};
+use super::selection::{
+    bind_device, selection_from_formats, start_receive, RemoteSelection, MAX_TRANSFER_BYTES,
+};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// An in-flight offer read, driven by the event loop (never synchronously).
+struct PendingRead {
+    fd: i32,
+    data: Vec<u8>,
+    reply: tokio::sync::oneshot::Sender<Option<DataResponse>>,
+}
 
 /// Wayland protocol state owned entirely by the worker thread.
 pub struct State {
@@ -37,6 +46,8 @@ pub struct State {
     /// the clipboard service adding its marker) is our own loopback and must
     /// not trigger a fresh advertisement.
     loopback_pending: bool,
+    /// Reads in progress; polled alongside the Wayland connection.
+    pending_reads: Vec<PendingRead>,
 }
 
 struct PublishedSource {
@@ -80,6 +91,7 @@ pub fn run(
         published: None,
         events: events.clone(),
         loopback_pending: false,
+        pending_reads: Vec::new(),
     };
     state.device = Some(bind_device(&manager, &seat, &qh)?);
     // Initial roundtrip delivers the current selection offer.
@@ -114,32 +126,104 @@ pub fn run(
             detail: err.to_string(),
         })?;
 
-        let Some(guard) = queue.prepare_read() else {
+        // Poll the Wayland connection AND every in-flight clipboard read in
+        // one pass. Reading a pipe synchronously would block the Wayland
+        // event queue that delivers the source's `send` event.
+        let guard = queue.prepare_read();
+        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(1 + state.pending_reads.len());
+        if let Some(ref g) = guard {
+            fds.push(libc::pollfd {
+                fd: g.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        for read in &state.pending_reads {
+            fds.push(libc::pollfd {
+                fd: read.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if fds.is_empty() {
+            std::thread::sleep(POLL_INTERVAL);
             if commands.is_closed() {
                 break;
             }
-            std::thread::sleep(POLL_INTERVAL);
             continue;
+        }
+        // SAFETY: pollfd array is valid for the call; every fd is owned by us.
+        let ready = unsafe {
+            libc::poll(
+                fds.as_mut_ptr(),
+                fds.len() as libc::nfds_t,
+                POLL_INTERVAL.as_millis() as i32,
+            )
         };
-        let mut pollfd = libc::pollfd {
-            fd: guard.connection_fd().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: pollfd is valid for the call; fd is our own connection.
-        let ready = unsafe { libc::poll(&mut pollfd, 1, POLL_INTERVAL.as_millis() as i32) };
         if ready > 0 {
-            if let Err(err) = guard.read() {
-                match err {
-                    wayland_client::backend::WaylandError::Io(ref e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    other => {
-                        return Err(Error::Protocol {
-                            component: "clipboard read",
-                            detail: other.to_string(),
-                        });
+            // Wayland fd is index 0 when a guard exists.
+            let wayland_idx = usize::from(guard.is_some());
+            if guard.is_some() && fds[0].revents != 0 {
+                if let Some(g) = guard {
+                    if let Err(err) = g.read() {
+                        match err {
+                            wayland_client::backend::WaylandError::Io(ref e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                            other => {
+                                return Err(Error::Protocol {
+                                    component: "clipboard read",
+                                    detail: other.to_string(),
+                                });
+                            }
+                        }
                     }
                 }
+            }
+            // Drain completed reads (EOF or error) without blocking.
+            let mut done = Vec::new();
+            for (i, read) in state.pending_reads.iter_mut().enumerate() {
+                let pfd = &fds[wayland_idx + i];
+                if pfd.revents == 0 {
+                    continue;
+                }
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    // SAFETY: read.fd is an owned non-blocking pipe read end;
+                    // the buffer is valid for n bytes.
+                    let n = unsafe { libc::read(read.fd, buf.as_mut_ptr().cast(), buf.len()) };
+                    if n == 0 {
+                        done.push(i);
+                        break;
+                    }
+                    if n > 0 {
+                        read.data.extend_from_slice(&buf[..n as usize]);
+                        if read.data.len() > MAX_TRANSFER_BYTES {
+                            tracing::warn!("clipboard transfer exceeded the size limit");
+                            read.data.clear();
+                            done.push(i);
+                            break;
+                        }
+                        continue;
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    tracing::warn!(error = %err, "clipboard pipe read failed");
+                    read.data.clear();
+                    done.push(i);
+                    break;
+                }
+            }
+            // Complete reads in reverse order so indices stay valid.
+            for i in done.into_iter().rev() {
+                let read = state.pending_reads.remove(i);
+                // SAFETY: fd is no longer used; close it now.
+                unsafe { libc::close(read.fd) };
+                let _ = read.reply.send(Some(DataResponse { data: read.data }));
             }
         }
         if commands.is_closed() {
@@ -176,10 +260,19 @@ fn handle_command(
             };
             let _ = reply.send(snapshot);
         }
-        Command::Read { request, reply } => {
-            let result = read_request(&state.remote, &request);
-            let _ = reply.send(result.ok());
-        }
+        Command::Read { request, reply } => match start_receive(&state.remote, &request) {
+            Ok(fd) => {
+                state.pending_reads.push(PendingRead {
+                    fd,
+                    data: Vec::new(),
+                    reply,
+                });
+            }
+            Err(err) => {
+                tracing::warn!(mime = %request.mime_type, error = %err, "clipboard read failed to start");
+                let _ = reply.send(None);
+            }
+        },
         Command::Publish { selection, reply } => {
             match publish(selection, manager, qh, state) {
                 Ok(()) => {
