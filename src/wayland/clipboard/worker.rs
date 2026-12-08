@@ -31,6 +31,12 @@ pub struct State {
     remote: RemoteSelection,
     /// A source we published; kept alive until the compositor cancels it.
     published: Option<PublishedSource>,
+    /// Notifies the RDP side when the local selection changes.
+    events: mpsc::UnboundedSender<Event>,
+    /// Set when we publish a selection; the resulting Selection event (incl.
+    /// the clipboard service adding its marker) is our own loopback and must
+    /// not trigger a fresh advertisement.
+    loopback_pending: bool,
 }
 
 struct PublishedSource {
@@ -72,6 +78,8 @@ pub fn run(
         device: None,
         remote: RemoteSelection::default(),
         published: None,
+        events: events.clone(),
+        loopback_pending: false,
     };
     state.device = Some(bind_device(&manager, &seat, &qh)?);
     // Initial roundtrip delivers the current selection offer.
@@ -212,6 +220,7 @@ fn publish(
         reason: "the data device is not bound".into(),
     })?;
     device.set_selection(Some(&source));
+    state.loopback_pending = true;
     // Cutefish's clipboard service takes over the selection right away; we
     // keep the source until `cancelled` so pending `send` callbacks are served.
     state.published = Some(PublishedSource { source, selection });
@@ -272,9 +281,27 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for State {
                 state.remote.formats.clear();
             }
             zwlr_data_control_device_v1::Event::Selection { id } => {
-                if id.is_none() {
-                    state.remote.offer = None;
-                    state.remote.formats.clear();
+                match id {
+                    Some(offer) => {
+                        state.remote.generation += 1;
+                        state.remote.offer = Some(offer);
+                        // `offer` events for this selection arrive before
+                        // `selection`, so formats are complete here.
+                        let is_loopback = state.loopback_pending;
+                        state.loopback_pending = false;
+                        if is_loopback {
+                            tracing::debug!("ignoring our own clipboard selection loopback");
+                            return;
+                        }
+                        let selection = selection_from_formats(state.remote.formats.clone());
+                        tracing::debug!(formats = ?selection.formats, "local clipboard selection changed");
+                        let _ = state.events.send(Event::LocalCopy(selection));
+                    }
+                    None => {
+                        state.remote.offer = None;
+                        state.remote.formats.clear();
+                        let _ = state.events.send(Event::Cleared);
+                    }
                 }
             }
             zwlr_data_control_device_v1::Event::Finished => {
