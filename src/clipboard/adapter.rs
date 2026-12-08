@@ -46,6 +46,31 @@ pub fn to_rdp_data(
     Ok(response)
 }
 
+/// Encode raw local clipboard bytes into the requested RDP format.
+/// CF_UNICODETEXT requires UTF-16LE; sending raw UTF-8 makes Windows/macOS
+/// clients mis-parse the payload (or hang). Text read from the local
+/// clipboard is UTF-8 and must be transcoded here.
+pub fn encode_local_bytes(
+    format_id: ClipboardFormatId,
+    mime_type: &str,
+    bytes: Vec<u8>,
+) -> Result<OwnedFormatDataResponse> {
+    match format_id {
+        ClipboardFormatId::CF_UNICODETEXT | ClipboardFormatId::CF_TEXT => {
+            let text = mime::decode_text(mime_type, &bytes).map_err(|reason| Error::Clipboard {
+                operation: "encode local clipboard text for RDP",
+                reason,
+            })?;
+            Ok(if format_id == ClipboardFormatId::CF_UNICODETEXT {
+                OwnedFormatDataResponse::new_unicode_string(&text)
+            } else {
+                OwnedFormatDataResponse::new_string(&text)
+            })
+        }
+        _ => Ok(OwnedFormatDataResponse::new_data(bytes)),
+    }
+}
+
 /// Decode an RDP `FormatData` response into a domain selection kind.
 pub fn from_rdp_data(format: &ClipboardFormat, data: &[u8]) -> Result<Option<SelectionKind>> {
     let kind = match format.id {
@@ -128,5 +153,41 @@ mod tests {
     fn local_text_data() {
         let response = local_data(&SelectionKind::Text("hi".into()), mime::TEXT_UTF8).unwrap();
         assert_eq!(response.data, b"hi");
+    }
+
+    #[test]
+    fn utf8_bytes_are_encoded_as_utf16le_for_unicode_text() {
+        // CF_UNICODETEXT must be UTF-16LE; raw UTF-8 makes clients mis-parse.
+        let response = encode_local_bytes(
+            ClipboardFormatId::CF_UNICODETEXT,
+            mime::TEXT_UTF8,
+            "hi".as_bytes().to_vec(),
+        )
+        .unwrap();
+        assert_eq!(response.data(), &[b'h', 0, b'i', 0, 0, 0]);
+        let decoded = from_rdp_data(
+            &ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+            response.data(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(decoded, SelectionKind::Text("hi".into()));
+    }
+
+    #[test]
+    fn latin1_string_is_transcoded_to_unicode() {
+        let response = encode_local_bytes(
+            ClipboardFormatId::CF_UNICODETEXT,
+            mime::STRING,
+            vec![0xE9], // é in Latin-1
+        )
+        .unwrap();
+        let decoded = from_rdp_data(
+            &ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+            response.data(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(decoded, SelectionKind::Text("é".into()));
     }
 }

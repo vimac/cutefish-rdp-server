@@ -151,6 +151,10 @@ impl CliprdrBackend for ClipboardBackend {
     }
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        tracing::info!(
+            format = request.format.value(),
+            "RDP client requested clipboard data"
+        );
         // The requested format is one WE advertised, not one from
         // `remote_formats` (that list is the client's own clipboard).
         let requested = ClipboardFormat::new(request.format);
@@ -168,8 +172,21 @@ impl CliprdrBackend for ClipboardBackend {
         let client = self.client.clone();
         let format_id = request.format;
         tokio::spawn(async move {
-            let response = match client.read(mime_type).await {
-                Some(data) => OwnedFormatDataResponse::new_data(data.data),
+            let response = match client.read(mime_type.to_string()).await {
+                Some(data) => {
+                    tracing::info!(
+                        bytes = data.data.len(),
+                        format = format_id.value(),
+                        "encoding clipboard data for RDP"
+                    );
+                    match adapter::encode_local_bytes(format_id, mime_type, data.data) {
+                        Ok(response) => response,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "cannot encode clipboard data for RDP");
+                            OwnedFormatDataResponse::new_error()
+                        }
+                    }
+                }
                 None => {
                     tracing::warn!(
                         format = format_id.value(),
@@ -179,9 +196,16 @@ impl CliprdrBackend for ClipboardBackend {
                 }
             };
             if let Some(tx) = events.get() {
-                let _ = tx.send(ServerEvent::Clipboard(ClipboardMessage::SendFormatData(
-                    response,
-                )));
+                if tx
+                    .send(ServerEvent::Clipboard(ClipboardMessage::SendFormatData(
+                        response,
+                    )))
+                    .is_err()
+                {
+                    tracing::error!("RDP event channel closed before clipboard data could be sent");
+                }
+            } else {
+                tracing::error!("RDP event sender not installed; clipboard data cannot be sent");
             }
         });
     }
