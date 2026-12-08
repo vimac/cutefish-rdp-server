@@ -1,7 +1,7 @@
 //! The clipboard worker's Wayland event loop. One OS thread, one wl_display.
 
 use std::os::fd::AsRawFd;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
@@ -25,6 +25,10 @@ use super::selection::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// A hung clipboard owner must not keep the worker's fd and reply slot forever.
+/// Slightly longer than the RDP side's REPLY_TIMEOUT so a normal slow owner
+/// still wins the race.
+const READ_DEADLINE: Duration = Duration::from_secs(8);
 
 /// An in-flight offer read, driven by the event loop (never synchronously).
 struct PendingRead {
@@ -32,6 +36,10 @@ struct PendingRead {
     data: Vec<u8>,
     /// The MIME actually read (may differ from requested for image aliases).
     mime_type: String,
+    /// Wall-clock deadline; expired reads are failed and their fd closed.
+    deadline: Instant,
+    /// Set on overflow/read error so we reply None instead of empty data.
+    failed: bool,
     reply: tokio::sync::oneshot::Sender<Option<DataResponse>>,
 }
 
@@ -128,6 +136,22 @@ pub fn run(
             detail: err.to_string(),
         })?;
 
+        // Fail and reclaim reads whose owner never finished. Without this a
+        // hung source leaks its pipe fd and reply slot forever.
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        for (i, read) in state.pending_reads.iter().enumerate() {
+            if now >= read.deadline {
+                expired.push(i);
+            }
+        }
+        for i in expired.into_iter().rev() {
+            let read = state.pending_reads.remove(i);
+            unsafe { libc::close(read.fd) };
+            tracing::warn!(mime = %read.mime_type, "clipboard read timed out");
+            let _ = read.reply.send(None);
+        }
+
         // Poll the Wayland connection AND every in-flight clipboard read in
         // one pass. Reading a pipe synchronously would block the Wayland
         // event queue that delivers the source's `send` event.
@@ -202,6 +226,7 @@ pub fn run(
                         if read.data.len() > MAX_TRANSFER_BYTES {
                             tracing::warn!("clipboard transfer exceeded the size limit");
                             read.data.clear();
+                            read.failed = true;
                             done.push(i);
                             break;
                         }
@@ -216,6 +241,7 @@ pub fn run(
                     }
                     tracing::warn!(error = %err, "clipboard pipe read failed");
                     read.data.clear();
+                    read.failed = true;
                     done.push(i);
                     break;
                 }
@@ -225,22 +251,26 @@ pub fn run(
                 let read = state.pending_reads.remove(i);
                 // SAFETY: fd is no longer used; close it now.
                 unsafe { libc::close(read.fd) };
+                if read.failed {
+                    let _ = read.reply.send(None);
+                    continue;
+                }
                 let data = if read.mime_type != crate::clipboard::mime::PNG
                     && crate::clipboard::mime::IMAGE_MIMES.contains(&read.mime_type.as_str())
                 {
                     // Normalize JPEG/GIF/TIFF/BMP to PNG so the RDP side can
                     // use one DIB conversion path. GIF takes its first frame.
                     match crate::clipboard::adapter::any_image_to_png(&read.data) {
-                        Ok(png) => png,
+                        Ok(png) => Some(png),
                         Err(err) => {
                             tracing::warn!(error = %err, "cannot convert clipboard image to PNG");
-                            Vec::new()
+                            None
                         }
                     }
                 } else {
-                    read.data
+                    Some(read.data)
                 };
-                let _ = read.reply.send(Some(DataResponse { data }));
+                let _ = read.reply.send(data.map(|data| DataResponse { data }));
             }
         }
         if commands.is_closed() {
@@ -283,6 +313,8 @@ fn handle_command(
                     fd,
                     data: Vec::new(),
                     mime_type,
+                    deadline: Instant::now() + READ_DEADLINE,
+                    failed: false,
                     reply,
                 });
             }
