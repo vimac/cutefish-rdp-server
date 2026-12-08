@@ -1,16 +1,17 @@
 //! CliprdrBackend implementation backed by the local clipboard Client.
 //!
-//! P0: text and image in both directions. Files are handled by the core
-//! library's state machine but the OS-side file adapter lands in a later
-//! phase; file formats are deliberately not advertised yet.
+//! Text and images travel in both directions. Files use the RDP stream file
+//! clipboard: the local side advertises FileGroupDescriptorW and serves
+//! FileContentsRequest(SIZE/RANGE) from the cached local paths; incoming files
+//! are downloaded to a private temp dir and published as text/uri-list.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend};
 use ironrdp_cliprdr::pdu::{
-    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
-    FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
-    OwnedFormatDataResponse,
+    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsFlags,
+    FileContentsRequest, FileContentsResponse, FileDescriptor, FormatDataRequest,
+    FormatDataResponse, LockDataId, OwnedFormatDataResponse,
 };
 use ironrdp_core::impl_as_any;
 use ironrdp_server::ServerEvent;
@@ -18,9 +19,14 @@ use tokio::sync::mpsc;
 
 use crate::clipboard::adapter;
 use crate::clipboard::bridge::Client;
-use crate::clipboard::{mime, Selection, SelectionKind};
+use crate::clipboard::files;
+use crate::clipboard::{mime, FileEntry, Selection, SelectionKind};
 
 type EventSender = Arc<OnceLock<mpsc::UnboundedSender<ServerEvent>>>;
+type SharedFiles = Arc<Mutex<Vec<FileEntry>>>;
+
+/// Max bytes of one file we will serve in a single RANGE response.
+const MAX_FILE_CHUNK: usize = 4 * 1024 * 1024;
 
 /// Per-connection backend. All callbacks that need to talk to the local
 /// clipboard spawn a short task; the shared event sender is captured by clone.
@@ -30,6 +36,9 @@ pub struct ClipboardBackend {
     client: Client,
     /// Formats the RDP client last advertised (remote copy).
     remote_formats: Vec<ClipboardFormat>,
+    /// Local files backing the advertised FileGroupDescriptorW, indexed to
+    /// match the descriptor list sent to the client.
+    local_files: SharedFiles,
 }
 
 impl_as_any!(ClipboardBackend);
@@ -40,6 +49,7 @@ impl ClipboardBackend {
             events,
             client,
             remote_formats: Vec::new(),
+            local_files: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -51,20 +61,94 @@ impl ClipboardBackend {
         }
     }
 
+    /// Advertise a local selection. Files need a different message
+    /// (`SendInitiateFileCopy`) that carries the descriptor list itself.
+    async fn announce_selection(
+        events: EventSender,
+        client: Client,
+        local_files: SharedFiles,
+        selection: Selection,
+    ) {
+        let is_files = selection
+            .formats
+            .iter()
+            .any(|m| m == mime::URI_LIST || m == mime::GNOME_COPIED);
+
+        if is_files {
+            // Read the actual uri-list so we know the real local paths to
+            // serve later via FileContentsRequest.
+            let Some(data) = client.read(mime::URI_LIST).await else {
+                tracing::warn!("cannot read uri-list for a file clipboard selection");
+                return;
+            };
+            let paths = match files::parse_uri_list(&data.data) {
+                Ok(paths) => paths,
+                Err(err) => {
+                    tracing::warn!(error = %err, "cannot parse clipboard uri-list");
+                    return;
+                }
+            };
+            let entries = files::entries_from_paths(&paths);
+            if entries.is_empty() {
+                tracing::warn!("clipboard file selection has no readable files");
+                return;
+            }
+            let descriptors: Vec<FileDescriptor> = entries
+                .iter()
+                .filter_map(|entry| match files::to_rdp_descriptor(entry) {
+                    Ok(d) => Some(d),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "skipping an unrepresentable clipboard file");
+                        None
+                    }
+                })
+                .collect();
+            if descriptors.is_empty() {
+                return;
+            }
+            match local_files.lock() {
+                Ok(mut guard) => *guard = entries,
+                Err(err) => {
+                    tracing::warn!(error = %err, "local file cache lock poisoned");
+                    return;
+                }
+            }
+            tracing::info!(
+                count = descriptors.len(),
+                "advertising local clipboard files"
+            );
+            if let Some(tx) = events.get() {
+                let _ = tx.send(ServerEvent::Clipboard(
+                    ClipboardMessage::SendInitiateFileCopy(descriptors),
+                ));
+            }
+            return;
+        }
+
+        let formats = mime::rdp_formats_for(&selection.formats);
+        if formats.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = local_files.lock() {
+            guard.clear();
+        }
+        tracing::info!(count = formats.len(), "advertising local clipboard formats");
+        if let Some(tx) = events.get() {
+            let _ = tx.send(ServerEvent::Clipboard(ClipboardMessage::SendInitiateCopy(
+                formats,
+            )));
+        }
+    }
+
     /// Advertise the current local selection to the RDP client.
     fn advertise_local(&self) {
         let events = Arc::clone(&self.events);
         let client = self.client.clone();
+        let local_files = Arc::clone(&self.local_files);
         tokio::spawn(async move {
             match client.current().await {
                 Some(selection) if !selection.is_empty() => {
-                    let formats = mime::rdp_formats_for(&selection.formats);
-                    tracing::info!(count = formats.len(), "advertising local clipboard formats");
-                    if let Some(tx) = events.get() {
-                        let _ = tx.send(ServerEvent::Clipboard(
-                            ClipboardMessage::SendInitiateCopy(formats),
-                        ));
-                    }
+                    Self::announce_selection(events, client, local_files, selection).await;
                 }
                 _ => tracing::debug!("local clipboard is empty; nothing to advertise"),
             }
@@ -76,24 +160,20 @@ impl ClipboardBackend {
     /// formats from an old advertisement.
     fn watch_local_changes(&self) {
         let events = Arc::clone(&self.events);
-        let mut rx = self.client.subscribe();
+        let client = self.client.clone();
+        let local_files = Arc::clone(&self.local_files);
+        let mut rx = client.subscribe();
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
                     Ok(crate::clipboard::bridge::Event::LocalCopy(selection)) => {
-                        let formats = mime::rdp_formats_for(&selection.formats);
-                        if formats.is_empty() {
-                            continue; // file-only selections need the file phase
-                        }
-                        tracing::info!(
-                            count = formats.len(),
-                            "local clipboard changed; re-advertising"
-                        );
-                        if let Some(tx) = events.get() {
-                            let _ = tx.send(ServerEvent::Clipboard(
-                                ClipboardMessage::SendInitiateCopy(formats),
-                            ));
-                        }
+                        Self::announce_selection(
+                            Arc::clone(&events),
+                            client.clone(),
+                            Arc::clone(&local_files),
+                            selection,
+                        )
+                        .await;
                     }
                     Ok(crate::clipboard::bridge::Event::Cleared) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -106,12 +186,15 @@ impl ClipboardBackend {
 
 impl CliprdrBackend for ClipboardBackend {
     fn temporary_directory(&self) -> &str {
-        "" // no file transfers in P0
+        // Used by the core library for client->server file downloads.
+        static DIR: OnceLock<String> = OnceLock::new();
+        DIR.get_or_init(|| super::download_dir().to_str().unwrap_or("/tmp").to_string())
     }
 
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
-        // No file clipboard, no locking: text and bitmap only.
-        ClipboardGeneralCapabilityFlags::empty()
+        // Stream file clipboard: we serve local files via FileContentsRequest.
+        // No locking (clipDataId) and no huge-file support in this phase.
+        ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
     }
 
     fn on_ready(&mut self) {
@@ -136,8 +219,21 @@ impl CliprdrBackend for ClipboardBackend {
             })
             .collect();
         tracing::debug!(formats = ?names, "remote clipboard formats changed");
-        // Pull the client's content so the local clipboard mirrors it. Prefer
-        // text, then bitmap; the core library handles the request/response.
+        // If the client copied files, paste the FileGroupDescriptorW so the
+        // core library parses it and calls on_remote_file_list. The file
+        // contents are then fetched lazily when the local app reads them.
+        let file_format = available_formats.iter().find(|f| {
+            f.name
+                .as_ref()
+                .map(|n| n.value() == ironrdp_cliprdr::pdu::ClipboardFormatName::FILE_LIST.value())
+                .unwrap_or(false)
+        });
+        if let Some(format) = file_format {
+            tracing::info!("remote clipboard has files; requesting the file list");
+            self.queue(ClipboardMessage::SendInitiatePaste(format.id));
+            return;
+        }
+        // Otherwise prefer text, then bitmap; the core handles the response.
         let preferred = [
             ClipboardFormatId::CF_UNICODETEXT,
             ClipboardFormatId::CF_DIBV5,
@@ -254,7 +350,11 @@ impl CliprdrBackend for ClipboardBackend {
             SelectionKind::Image { .. } => vec![mime::PNG.to_string()],
             _ => Vec::new(),
         };
-        let selection = Selection { formats, kind };
+        let selection = Selection {
+            formats,
+            kind,
+            ..Default::default()
+        };
         let client = self.client.clone();
         tokio::spawn(async move {
             if !client.publish(selection).await {
@@ -263,16 +363,114 @@ impl CliprdrBackend for ClipboardBackend {
         });
     }
 
-    fn on_file_contents_request(&mut self, _: FileContentsRequest) {
-        // P0 has no file transfer; capability bits are off, so this must not
-        // be called. Log if a client ignores the negotiation anyway.
-        tracing::warn!("file contents requested although file clipboard is not advertised");
+    fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+        let stream_id = request.stream_id;
+        let entry = {
+            let guard = match self.local_files.lock() {
+                Ok(guard) => guard,
+                Err(err) => {
+                    tracing::warn!(error = %err, "local file cache lock poisoned");
+                    self.queue(ClipboardMessage::SendFileContentsResponse(
+                        FileContentsResponse::new_error(stream_id),
+                    ));
+                    return;
+                }
+            };
+            match usize::try_from(request.index)
+                .ok()
+                .and_then(|i| guard.get(i))
+                .cloned()
+            {
+                Some(entry) => entry,
+                None => {
+                    tracing::warn!(
+                        index = request.index,
+                        "file contents requested for an unknown index"
+                    );
+                    self.queue(ClipboardMessage::SendFileContentsResponse(
+                        FileContentsResponse::new_error(stream_id),
+                    ));
+                    return;
+                }
+            }
+        };
+        let Some(path) = entry.path.clone() else {
+            tracing::warn!("requested a file with no local path");
+            self.queue(ClipboardMessage::SendFileContentsResponse(
+                FileContentsResponse::new_error(stream_id),
+            ));
+            return;
+        };
+
+        let events = Arc::clone(&self.events);
+        tokio::task::spawn_blocking(move || {
+            let response = if request.flags.contains(FileContentsFlags::SIZE) {
+                // SIZE: use the size captured at advertisement time so the
+                // client's range calculations stay consistent even if the
+                // file changed on disk.
+                FileContentsResponse::new_size_response(stream_id, entry.size)
+            } else if request.flags.contains(FileContentsFlags::RANGE) {
+                read_file_range(&path, stream_id, request.position, request.requested_size)
+            } else {
+                FileContentsResponse::new_error(stream_id)
+            };
+            if let Some(tx) = events.get() {
+                let _ = tx.send(ServerEvent::Clipboard(
+                    ClipboardMessage::SendFileContentsResponse(response),
+                ));
+            }
+        });
     }
 
-    fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {
-        tracing::debug!("ignoring a file contents response (file transfer not enabled)");
+    fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
+        // Handled by the incoming-file downloader (RDP -> local) in mod.rs.
+        super::handle_file_contents_response(&response);
+    }
+
+    fn on_remote_file_list(&mut self, files: &[FileDescriptor], clip_data_id: Option<u32>) {
+        super::start_incoming_download(
+            Arc::clone(&self.events),
+            files,
+            clip_data_id,
+            self.client.clone(),
+        );
     }
 
     fn on_lock(&mut self, _: LockDataId) {}
     fn on_unlock(&mut self, _: LockDataId) {}
+}
+
+/// Read one RANGE chunk from a local file into a FileContentsResponse.
+fn read_file_range(
+    path: &std::path::Path,
+    stream_id: u32,
+    position: u64,
+    requested_size: u32,
+) -> FileContentsResponse<'static> {
+    use std::io::{Read, Seek};
+    let max_len = (requested_size as usize).min(MAX_FILE_CHUNK);
+    if max_len == 0 {
+        return FileContentsResponse::new_error(stream_id);
+    }
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "cannot open clipboard file");
+            return FileContentsResponse::new_error(stream_id);
+        }
+    };
+    if file.seek(std::io::SeekFrom::Start(position)).is_err() {
+        return FileContentsResponse::new_error(stream_id);
+    }
+    let mut buf = vec![0u8; max_len];
+    match file.read(&mut buf) {
+        Ok(n) => {
+            buf.truncate(n);
+            FileContentsResponse::new_data_response(stream_id, buf)
+        }
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "cannot read clipboard file");
+            FileContentsResponse::new_error(stream_id)
+        }
+    }
 }

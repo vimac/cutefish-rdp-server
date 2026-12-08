@@ -11,6 +11,7 @@
 
 pub mod adapter;
 pub mod bridge;
+pub mod files;
 pub mod mime;
 
 use std::path::PathBuf;
@@ -29,12 +30,17 @@ pub struct FileEntry {
     pub is_directory: bool,
 }
 
+use std::collections::HashMap;
+
 /// A selection snapshot. A single copy can carry several representations;
 /// `formats` lists every MIME type the source advertised, in source order.
+/// `payloads` holds pre-serialized bytes for MIMEs whose data cannot be
+/// derived from `kind` (e.g. downloaded files served as text/uri-list).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Selection {
     pub formats: Vec<String>,
     pub kind: SelectionKind,
+    pub payloads: HashMap<String, Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,6 +64,7 @@ impl Selection {
         Self {
             formats: mime::text_mimes(),
             kind: SelectionKind::Text(value.into()),
+            payloads: HashMap::new(),
         }
     }
 
@@ -66,6 +73,7 @@ impl Selection {
         Self {
             formats: vec![mime::PNG.to_string()],
             kind: SelectionKind::Image { png },
+            payloads: HashMap::new(),
         }
     }
 

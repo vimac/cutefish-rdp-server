@@ -440,11 +440,20 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for State {
         match event {
             zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
                 let data = state.published.as_ref().and_then(|p| {
-                    if p.source == *source && p.selection.formats.contains(&mime_type) {
-                        crate::clipboard::adapter::local_data(&p.selection.kind, &mime_type).ok()
-                    } else {
-                        None
+                    if p.source != *source {
+                        return None;
                     }
+                    if !p.selection.formats.contains(&mime_type) {
+                        return None;
+                    }
+                    // Pre-serialized payloads (e.g. downloaded file uri-lists)
+                    // take priority; otherwise derive from the domain kind.
+                    if let Some(bytes) = p.selection.payloads.get(&mime_type) {
+                        return Some(crate::clipboard::DataResponse {
+                            data: bytes.clone(),
+                        });
+                    }
+                    crate::clipboard::adapter::local_data(&p.selection.kind, &mime_type).ok()
                 });
                 // SAFETY: fd is a fresh write end supplied by the compositor;
                 // writing then dropping closes it, which signals completion.
