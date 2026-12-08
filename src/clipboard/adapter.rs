@@ -4,8 +4,10 @@
 //! *selection* (which RDP format to advertise for which MIME) lives in
 //! [`super::mime`]; this module turns the bytes into the chosen format.
 
-use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, OwnedFormatDataResponse};
-use ironrdp_cliprdr_format::bitmap;
+use ironrdp_cliprdr::pdu::{
+    ClipboardFormat, ClipboardFormatId, ClipboardFormatName, OwnedFormatDataResponse,
+};
+use ironrdp_cliprdr_format::{bitmap, html};
 
 use super::mime;
 use super::DataResponse;
@@ -67,12 +69,53 @@ pub fn encode_local_bytes(
                 OwnedFormatDataResponse::new_string(&text)
             })
         }
+        // Bitmap: the worker normalizes image aliases to PNG before replying,
+        // but normalize here too so callers can pass raw JPEG/GIF/TIFF safely.
+        ClipboardFormatId::CF_DIBV5 | ClipboardFormatId::CF_DIB
+            if mime_type != mime::PNG && mime::IMAGE_MIMES.contains(&mime_type) =>
+        {
+            let png = any_image_to_png(&bytes)?;
+            let dib = if format_id == ClipboardFormatId::CF_DIBV5 {
+                bitmap::png_to_cf_dibv5(&png)
+            } else {
+                bitmap::png_to_cf_dib(&png)
+            }
+            .map_err(|err| Error::Clipboard {
+                operation: "convert clipboard image to RDP bitmap",
+                reason: err.to_string(),
+            })?;
+            Ok(OwnedFormatDataResponse::new_data(dib))
+        }
+        // Local text/html is a plain fragment; wrap it into CF_HTML on the wire.
+        id if id == mime::HTML_ID && mime_type == mime::HTML => {
+            let fragment = String::from_utf8(bytes).map_err(|err| Error::Clipboard {
+                operation: "encode local clipboard HTML for RDP",
+                reason: format!("HTML is not valid UTF-8: {err}"),
+            })?;
+            Ok(OwnedFormatDataResponse::new_data(
+                html::plain_html_to_cf_html(&fragment).into_bytes(),
+            ))
+        }
         _ => Ok(OwnedFormatDataResponse::new_data(bytes)),
     }
 }
 
 /// Decode an RDP `FormatData` response into a domain selection kind.
 pub fn from_rdp_data(format: &ClipboardFormat, data: &[u8]) -> Result<Option<SelectionKind>> {
+    // HTML is a registered format: its id is chosen by the advertiser, so the
+    // name is authoritative (the id fallback handles our own HTML_ID).
+    let is_html = format.name.as_ref().map(|n| n.value())
+        == Some(ClipboardFormatName::HTML.value())
+        || format.id == mime::HTML_ID;
+    if is_html {
+        let fragment = html::cf_html_to_plain_html(data).map_err(|err| Error::Clipboard {
+            operation: "decode CF_HTML",
+            reason: err.to_string(),
+        })?;
+        return Ok(Some(SelectionKind::Html {
+            html: fragment.to_owned(),
+        }));
+    }
     let kind = match format.id {
         ClipboardFormatId::CF_UNICODETEXT => {
             let text =
@@ -101,6 +144,32 @@ pub fn from_rdp_data(format: &ClipboardFormat, data: &[u8]) -> Result<Option<Sel
         _ => return Ok(None),
     };
     Ok(Some(kind))
+}
+
+/// Decode any supported raster image (PNG/JPEG/GIF/TIFF/BMP) into PNG bytes.
+/// GIF animated content uses its first frame. This is the single conversion
+/// point that lets the RDP side use one PNG -> CF_DIB path for every image.
+pub fn any_image_to_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    use image::ImageReader;
+    use std::io::Cursor;
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| Error::Clipboard {
+            operation: "detect clipboard image format",
+            reason: err.to_string(),
+        })?;
+    let decoded = reader.decode().map_err(|err| Error::Clipboard {
+        operation: "decode clipboard image",
+        reason: err.to_string(),
+    })?;
+    let mut out = Cursor::new(Vec::new());
+    decoded
+        .write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|err| Error::Clipboard {
+            operation: "encode clipboard image as PNG",
+            reason: err.to_string(),
+        })?;
+    Ok(out.into_inner())
 }
 
 /// Decode a UTF-16LE byte slice, tolerating a trailing null terminator.
@@ -172,6 +241,37 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(decoded, SelectionKind::Text("hi".into()));
+    }
+
+    #[test]
+    fn image_alias_to_png_is_idempotent() {
+        // Generate a valid JPEG via image, then normalize it to PNG twice.
+        let img = image::DynamicImage::new_rgb8(2, 2);
+        let mut jpeg = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        let png = any_image_to_png(&jpeg).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(any_image_to_png(&png).unwrap(), png);
+    }
+
+    #[test]
+    fn html_fragment_roundtrips_through_cf_html() {
+        let format = ClipboardFormat::new(mime::HTML_ID).with_name(ClipboardFormatName::HTML);
+        // Outbound: local plain fragment -> CF_HTML wire bytes.
+        let wire = encode_local_bytes(mime::HTML_ID, mime::HTML, b"<b>hello</b>".to_vec()).unwrap();
+        assert!(String::from_utf8_lossy(wire.data()).contains("Version:0.9"));
+        // Inbound: CF_HTML wire bytes -> plain fragment.
+        let decoded = from_rdp_data(&format, wire.data()).unwrap().unwrap();
+        assert_eq!(
+            decoded,
+            SelectionKind::Html {
+                html: "<b>hello</b>".into()
+            }
+        );
     }
 
     #[test]

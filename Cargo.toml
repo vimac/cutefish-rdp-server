@@ -21,6 +21,8 @@ ironrdp-svc = { git = "https://github.com/Devolutions/IronRDP.git", rev = "1e2c3
 ironrdp-cliprdr = { git = "https://github.com/Devolutions/IronRDP.git", rev = "1e2c37e652ac1bdebcf7522fe31eaad7938e06b7" }
 ironrdp-cliprdr-format = { git = "https://github.com/Devolutions/IronRDP.git", rev = "1e2c37e652ac1bdebcf7522fe31eaad7938e06b7" }
 ironrdp-core = { git = "https://github.com/Devolutions/IronRDP.git", rev = "1e2c37e652ac1bdebcf7522fe31eaad7938e06b7" }
+# Decode JPEG/GIF/TIFF/BMP clipboard images into PNG for the RDP DIB path.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "tiff", "bmp"] }
 ksni = "0.3"
 async-trait = "0.1"
 bitflags = "2"

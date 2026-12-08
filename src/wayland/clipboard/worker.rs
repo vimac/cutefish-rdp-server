@@ -30,6 +30,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 struct PendingRead {
     fd: i32,
     data: Vec<u8>,
+    /// The MIME actually read (may differ from requested for image aliases).
+    mime_type: String,
     reply: tokio::sync::oneshot::Sender<Option<DataResponse>>,
 }
 
@@ -223,7 +225,22 @@ pub fn run(
                 let read = state.pending_reads.remove(i);
                 // SAFETY: fd is no longer used; close it now.
                 unsafe { libc::close(read.fd) };
-                let _ = read.reply.send(Some(DataResponse { data: read.data }));
+                let data = if read.mime_type != crate::clipboard::mime::PNG
+                    && crate::clipboard::mime::IMAGE_MIMES.contains(&read.mime_type.as_str())
+                {
+                    // Normalize JPEG/GIF/TIFF/BMP to PNG so the RDP side can
+                    // use one DIB conversion path. GIF takes its first frame.
+                    match crate::clipboard::adapter::any_image_to_png(&read.data) {
+                        Ok(png) => png,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "cannot convert clipboard image to PNG");
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    read.data
+                };
+                let _ = read.reply.send(Some(DataResponse { data }));
             }
         }
         if commands.is_closed() {
@@ -261,10 +278,11 @@ fn handle_command(
             let _ = reply.send(snapshot);
         }
         Command::Read { request, reply } => match start_receive(&state.remote, &request) {
-            Ok(fd) => {
+            Ok((fd, mime_type)) => {
                 state.pending_reads.push(PendingRead {
                     fd,
                     data: Vec::new(),
+                    mime_type,
                     reply,
                 });
             }
