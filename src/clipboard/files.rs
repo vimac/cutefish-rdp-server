@@ -77,8 +77,8 @@ pub fn parse_uri_list(data: &[u8]) -> Result<Vec<PathBuf>> {
         // file:///path/to/x -> the decoded string is "/path/to/x" (the third
         // slash is the leading '/' of the absolute path). On some producers
         // file://host/path appears; only local (empty/host=localhost) is valid.
-        if !decoded.starts_with('/') {
-            tracing::debug!(path = %decoded, "skipping non-local file URI");
+        if !decoded.starts_with('/') || decoded.contains('\0') {
+            tracing::debug!(path = %decoded, "skipping non-local or malformed file URI");
             continue;
         }
         paths.push(PathBuf::from(decoded));
@@ -377,5 +377,45 @@ mod tests {
         assert!(safe_remote_path(base, Some("a\\..\\b"), "file.txt").is_none());
         assert!(safe_remote_path(base, None, "a:b").is_none());
         assert!(safe_remote_path(base, None, "../escape").is_none());
+        assert!(safe_remote_path(base, None, "a/b").is_none());
+        assert!(safe_remote_path(base, None, "a\\b").is_none());
+        assert!(safe_remote_path(base, None, "nul\0byte").is_none());
+        assert!(safe_remote_path(base, Some("/absolute"), "x").is_none());
+    }
+
+    #[test]
+    fn oversized_relative_path_is_rejected() {
+        // 300 UTF-16 units in relative path alone exceeds the 259 wire limit.
+        let entry = FileEntry {
+            name: "x".into(),
+            relative_path: Some("a".repeat(300)),
+            path: None,
+            size: 0,
+            last_write_time: 0,
+            is_directory: false,
+        };
+        assert!(to_rdp_descriptor(&entry).is_err());
+        // 259 total (128 + 1 + 130) is accepted.
+        let entry = FileEntry {
+            name: "b".repeat(130),
+            relative_path: Some("a".repeat(128)),
+            ..entry
+        };
+        assert!(to_rdp_descriptor(&entry).is_ok());
+    }
+
+    #[test]
+    fn malicious_uri_lists_never_panic() {
+        let cases: [&[u8]; 6] = [
+            b"",
+            b"\xff\xfe invalid utf8",
+            b"file://",          // no path
+            b"file:///%",        // truncated escape
+            b"file:///%00",      // NUL in path
+            b"file:///\xc3\x28", // invalid UTF-8 in escape result
+        ];
+        for case in cases {
+            let _ = parse_uri_list(case); // must not panic
+        }
     }
 }

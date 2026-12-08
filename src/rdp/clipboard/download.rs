@@ -92,7 +92,10 @@ async fn request(
             return None;
         }
     }
-    let sender = events.get()?.clone();
+    let Some(sender) = events.get().cloned() else {
+        let _ = waiters().lock().map(|mut m| m.remove(&stream_id));
+        return None;
+    };
     if sender
         .send(ServerEvent::Clipboard(
             ClipboardMessage::SendFileContentsRequest(request),

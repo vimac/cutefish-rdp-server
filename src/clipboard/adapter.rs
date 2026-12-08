@@ -290,4 +290,37 @@ mod tests {
         .unwrap();
         assert_eq!(decoded, SelectionKind::Text("é".into()));
     }
+
+    #[test]
+    fn malformed_images_never_panic() {
+        // Truncated/garbage payloads must return Err, not panic.
+        let cases: [&[u8]; 5] = [
+            b"",
+            b"\x89PNG\r\n\x1a\n",               // PNG header only
+            b"\xff\xd8\xff",                    // JPEG magic only
+            b"GIF89a",                          // GIF magic only
+            b"II*\x00 garbage garbage garbage", // broken TIFF
+        ];
+        for case in cases {
+            let _ = any_image_to_png(case); // must not panic
+        }
+    }
+
+    #[test]
+    fn malformed_cf_html_never_panic() {
+        let cases: [&[u8]; 4] = [
+            b"",
+            b"not html at all",
+            b"Version:0.9\r\nStartHTML:999999\r\nEndHTML:1\r\nbroken",
+            b"Version:9.9\r\nStartHTML:abc\r\n",
+        ];
+        for case in cases {
+            // Both directions must tolerate malformed input.
+            let _ = html::cf_html_to_plain_html(case);
+            let _ = from_rdp_data(
+                &ClipboardFormat::new(mime::HTML_ID).with_name(ClipboardFormatName::HTML),
+                case,
+            );
+        }
+    }
 }

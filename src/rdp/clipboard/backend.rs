@@ -15,7 +15,7 @@ use ironrdp_cliprdr::pdu::{
 };
 use ironrdp_core::impl_as_any;
 use ironrdp_server::ServerEvent;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::clipboard::adapter;
 use crate::clipboard::bridge::Client;
@@ -36,9 +36,20 @@ pub struct ClipboardBackend {
     client: Client,
     /// Formats the RDP client last advertised (remote copy).
     remote_formats: Vec<ClipboardFormat>,
+    /// Format of the most recent `initiate_paste`. FormatDataResponse carries
+    /// no format id, so this pins the format even if a new FormatList arrives.
+    pending_paste_format: Option<ClipboardFormat>,
     /// Local files backing the advertised FileGroupDescriptorW, indexed to
     /// match the descriptor list sent to the client.
     local_files: SharedFiles,
+    /// Signalled on Drop so the broadcast watcher task exits with the connection.
+    watcher_stop: watch::Sender<bool>,
+}
+
+impl Drop for ClipboardBackend {
+    fn drop(&mut self) {
+        let _ = self.watcher_stop.send(true);
+    }
 }
 
 impl_as_any!(ClipboardBackend);
@@ -49,7 +60,9 @@ impl ClipboardBackend {
             events,
             client,
             remote_formats: Vec::new(),
+            pending_paste_format: None,
             local_files: Arc::new(Mutex::new(Vec::new())),
+            watcher_stop: watch::channel(false).0,
         }
     }
 
@@ -59,6 +72,12 @@ impl ClipboardBackend {
                 tracing::warn!(error = %err, "cannot queue a clipboard message");
             }
         }
+    }
+
+    /// Pin the format we are about to paste, then issue the request.
+    fn initiate_paste(&mut self, format: ClipboardFormat) {
+        self.pending_paste_format = Some(format.clone());
+        self.queue(ClipboardMessage::SendInitiatePaste(format.id));
     }
 
     /// Advertise a local selection. Files need a different message
@@ -163,21 +182,44 @@ impl ClipboardBackend {
         let client = self.client.clone();
         let local_files = Arc::clone(&self.local_files);
         let mut rx = client.subscribe();
+        let mut stop = self.watcher_stop.subscribe();
         tokio::spawn(async move {
             loop {
-                match rx.recv().await {
-                    Ok(crate::clipboard::bridge::Event::LocalCopy(selection)) => {
-                        Self::announce_selection(
-                            Arc::clone(&events),
-                            client.clone(),
-                            Arc::clone(&local_files),
-                            selection,
-                        )
-                        .await;
+                tokio::select! {
+                    _ = stop.changed() => {
+                        if *stop.borrow() {
+                            tracing::debug!("clipboard watcher stopping with its connection");
+                            break;
+                        }
                     }
-                    Ok(crate::clipboard::bridge::Event::Cleared) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    received = rx.recv() => match received {
+                        Ok(crate::clipboard::bridge::Event::LocalCopy(selection)) => {
+                            Self::announce_selection(
+                                Arc::clone(&events),
+                                client.clone(),
+                                Arc::clone(&local_files),
+                                selection,
+                            )
+                            .await;
+                        }
+                        Ok(crate::clipboard::bridge::Event::Cleared) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            // Rapid clipboard flips overflowed the channel.
+                            // Re-read the LATEST state instead of replaying
+                            // the stale backlog.
+                            tracing::debug!(skipped, "clipboard events lagged; re-syncing");
+                            if let Some(selection) = client.current().await {
+                                Self::announce_selection(
+                                    Arc::clone(&events),
+                                    client.clone(),
+                                    Arc::clone(&local_files),
+                                    selection,
+                                )
+                                .await;
+                            }
+                        },
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
                 }
             }
         });
@@ -230,7 +272,7 @@ impl CliprdrBackend for ClipboardBackend {
         });
         if let Some(format) = file_format {
             tracing::info!("remote clipboard has files; requesting the file list");
-            self.queue(ClipboardMessage::SendInitiatePaste(format.id));
+            self.initiate_paste(format.clone());
             return;
         }
         // Otherwise prefer text, then HTML/bitmap; the core handles the response.
@@ -246,9 +288,11 @@ impl CliprdrBackend for ClipboardBackend {
         .into_iter()
         .find(|id| available_formats.iter().any(|f| f.id == *id));
         if let Some(format) = html_format {
-            self.queue(ClipboardMessage::SendInitiatePaste(format.id));
+            self.initiate_paste(format.clone());
         } else if let Some(id) = preferred {
-            self.queue(ClipboardMessage::SendInitiatePaste(id));
+            if let Some(format) = available_formats.iter().find(|f| f.id == id) {
+                self.initiate_paste(format.clone());
+            }
         }
     }
 
@@ -314,33 +358,14 @@ impl CliprdrBackend for ClipboardBackend {
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
         if response.is_error() {
+            self.pending_paste_format = None;
             tracing::warn!("the RDP clipboard owner could not supply the requested data");
             return;
         }
-        // A FormatDataResponse does not carry its format id; it answers the
-        // most recent `initiate_paste`. Pick the highest-priority supported
-        // format the client advertised in its last FormatList.
-        let format = self
-            .remote_formats
-            .iter()
-            .find(|f| f.id == ClipboardFormatId::CF_UNICODETEXT)
-            .or_else(|| {
-                self.remote_formats.iter().find(|f| {
-                    f.name.as_ref().map(|n| n.value())
-                        == Some(ironrdp_cliprdr::pdu::ClipboardFormatName::HTML.value())
-                })
-            })
-            .or_else(|| {
-                self.remote_formats
-                    .iter()
-                    .find(|f| f.id == ClipboardFormatId::CF_DIBV5)
-            })
-            .or_else(|| {
-                self.remote_formats
-                    .iter()
-                    .find(|f| f.id == ClipboardFormatId::CF_DIB)
-            })
-            .cloned();
+        // A FormatDataResponse carries no format id: it answers the most
+        // recent initiate_paste. Use the format pinned at request time, not
+        // the (possibly replaced) remote_formats list.
+        let format = self.pending_paste_format.take();
         let Some(format) = format else {
             tracing::warn!("unexpected clipboard data response with no supported remote format");
             return;
