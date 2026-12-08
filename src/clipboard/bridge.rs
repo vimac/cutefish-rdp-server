@@ -82,10 +82,10 @@ impl Client {
             .flatten()
     }
 
-    pub async fn read(&self, mime_type: &str) -> Option<DataResponse> {
+    pub async fn read(&self, mime_type: impl Into<String>) -> Option<DataResponse> {
         self.call(|reply| Command::Read {
             request: DataRequest {
-                mime_type: mime_type.to_string(),
+                mime_type: mime_type.into(),
             },
             reply,
         })
