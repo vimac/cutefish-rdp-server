@@ -83,7 +83,11 @@ pub fn selection_from_formats(formats: Vec<String>) -> Selection {
     } else {
         SelectionKind::Empty
     };
-    Selection { formats, kind }
+    Selection {
+        formats,
+        kind,
+        ..Default::default()
+    }
 }
 
 fn mimes_contain(formats: &[String], candidates: &[&str]) -> bool {
