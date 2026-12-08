@@ -19,8 +19,11 @@ use std::path::PathBuf;
 /// One item from a file-selection clipboard (`text/uri-list`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
-    /// Display name, never a path (RDP FILEDESCRIPTORW.cFileName).
+    /// Basename, never a path (RDP FILEDESCRIPTORW.cFileName).
     pub name: String,
+    /// Directory portion relative to the copy root, wire form (`\` separator).
+    /// `None` means a root-level item. Never contains an absolute path.
+    pub relative_path: Option<String>,
     /// Absolute local path when the source is local; `None` for files offered
     /// by an RDP client that have not been downloaded yet.
     pub path: Option<PathBuf>,

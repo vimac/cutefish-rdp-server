@@ -233,7 +233,11 @@ impl CliprdrBackend for ClipboardBackend {
             self.queue(ClipboardMessage::SendInitiatePaste(format.id));
             return;
         }
-        // Otherwise prefer text, then bitmap; the core handles the response.
+        // Otherwise prefer text, then HTML/bitmap; the core handles the response.
+        let html_format = available_formats.iter().find(|f| {
+            f.name.as_ref().map(|n| n.value())
+                == Some(ironrdp_cliprdr::pdu::ClipboardFormatName::HTML.value())
+        });
         let preferred = [
             ClipboardFormatId::CF_UNICODETEXT,
             ClipboardFormatId::CF_DIBV5,
@@ -241,7 +245,9 @@ impl CliprdrBackend for ClipboardBackend {
         ]
         .into_iter()
         .find(|id| available_formats.iter().any(|f| f.id == *id));
-        if let Some(id) = preferred {
+        if let Some(format) = html_format {
+            self.queue(ClipboardMessage::SendInitiatePaste(format.id));
+        } else if let Some(id) = preferred {
             self.queue(ClipboardMessage::SendInitiatePaste(id));
         }
     }
@@ -319,6 +325,12 @@ impl CliprdrBackend for ClipboardBackend {
             .iter()
             .find(|f| f.id == ClipboardFormatId::CF_UNICODETEXT)
             .or_else(|| {
+                self.remote_formats.iter().find(|f| {
+                    f.name.as_ref().map(|n| n.value())
+                        == Some(ironrdp_cliprdr::pdu::ClipboardFormatName::HTML.value())
+                })
+            })
+            .or_else(|| {
                 self.remote_formats
                     .iter()
                     .find(|f| f.id == ClipboardFormatId::CF_DIBV5)
@@ -348,6 +360,7 @@ impl CliprdrBackend for ClipboardBackend {
         let formats = match &kind {
             SelectionKind::Text(_) => mime::text_mimes(),
             SelectionKind::Image { .. } => vec![mime::PNG.to_string()],
+            SelectionKind::Html { .. } => vec![mime::HTML.to_string()],
             _ => Vec::new(),
         };
         let selection = Selection {

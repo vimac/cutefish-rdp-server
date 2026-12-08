@@ -37,19 +37,37 @@ pub fn bind_device(
 /// returning the read fd. The caller (worker loop) must read the fd without
 /// blocking the Wayland event queue: the source's `send` event is delivered
 /// through that queue, so a synchronous read here would deadlock.
-pub fn start_receive(remote: &RemoteSelection, request: &DataRequest) -> Result<i32> {
+pub fn start_receive(remote: &RemoteSelection, request: &DataRequest) -> Result<(i32, String)> {
     use std::os::fd::{AsFd, FromRawFd};
 
     let offer = remote.offer.as_ref().ok_or_else(|| Error::Clipboard {
         operation: "read local clipboard data",
         reason: "the clipboard has no current selection".into(),
     })?;
-    if !remote.formats.iter().any(|m| m == &request.mime_type) {
-        return Err(Error::Clipboard {
-            operation: "read local clipboard data",
-            reason: format!("the current selection does not offer {}", request.mime_type),
-        });
+    // For bitmap formats the RDP side asks for PNG. If the local source only
+    // offers another image MIME, read that and transcode to PNG after the
+    // pipe drain (worker loop).
+    let actual_mime = if request.mime_type == crate::clipboard::mime::PNG
+        && !remote
+            .formats
+            .iter()
+            .any(|m| m == crate::clipboard::mime::PNG)
+    {
+        crate::clipboard::mime::IMAGE_MIMES
+            .iter()
+            .find(|m| remote.formats.iter().any(|f| f == **m))
+            .map(|m| (*m).to_string())
+    } else {
+        remote
+            .formats
+            .iter()
+            .find(|m| ***m == request.mime_type)
+            .cloned()
     }
+    .ok_or_else(|| Error::Clipboard {
+        operation: "read local clipboard data",
+        reason: format!("the current selection does not offer {}", request.mime_type),
+    })?;
 
     let mut fds = [0i32; 2];
     // SAFETY: pipe2 with valid pointers; O_CLOEXEC prevents leaking into
@@ -63,9 +81,9 @@ pub fn start_receive(remote: &RemoteSelection, request: &DataRequest) -> Result<
     // SAFETY: fds[1] is a freshly created, owned write end. Passing a
     // borrowed fd makes wayland-client dup it for the wire message.
     let write_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
-    offer.receive(request.mime_type.clone(), write_end.as_fd());
+    offer.receive(actual_mime.clone(), write_end.as_fd());
     drop(write_end); // close our copy so the reader sees EOF
-    Ok(fds[0])
+    Ok((fds[0], actual_mime))
 }
 
 /// Build a domain selection snapshot from an offer's MIME list.
@@ -73,8 +91,15 @@ pub fn selection_from_formats(formats: Vec<String>) -> Selection {
     use crate::clipboard::mime;
     let kind = if mimes_contain(&formats, &[mime::URI_LIST]) {
         SelectionKind::Files(Vec::new()) // file contents handled in a later phase
-    } else if formats.iter().any(|m| m == mime::PNG) {
+    } else if formats
+        .iter()
+        .any(|m| mime::IMAGE_MIMES.contains(&m.as_str()))
+    {
         SelectionKind::Image { png: Vec::new() }
+    } else if formats.iter().any(|m| m == mime::HTML) {
+        SelectionKind::Html {
+            html: String::new(),
+        }
     } else if mimes_contain(
         &formats,
         &[mime::TEXT_UTF8, mime::TEXT_PLAIN, mime::UTF8_STRING],

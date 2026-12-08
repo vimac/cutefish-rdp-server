@@ -33,6 +33,9 @@ pub const QT_IMAGE: &str = "application/x-qt-image";
 /// Text MIME aliases in source-priority order (highest fidelity first).
 pub const TEXT_MIMES: &[&str] = &[TEXT_UTF8, TEXT_PLAIN, UTF8_STRING, STRING, TEXT];
 
+/// Image MIME aliases, highest fidelity first. All decode to PNG internally.
+pub const IMAGE_MIMES: &[&str] = &[PNG, BMP, TIFF, JPEG, GIF];
+
 pub fn text_mimes() -> Vec<String> {
     TEXT_MIMES.iter().map(|m| (*m).to_string()).collect()
 }
@@ -114,7 +117,7 @@ pub fn rdp_formats_for(formats: &[String]) -> Vec<ClipboardFormat> {
         if has(HTML) {
             result.push(ClipboardFormat::new(HTML_ID).with_name(ClipboardFormatName::HTML));
         }
-        if has(PNG) || has(BMP) {
+        if IMAGE_MIMES.iter().any(|m| has(m)) {
             result.push(ClipboardFormat::new(ClipboardFormatId::CF_DIBV5));
             result.push(ClipboardFormat::new(ClipboardFormatId::CF_DIB));
         }
@@ -142,6 +145,8 @@ pub fn local_mime_for(format: &ClipboardFormat) -> Option<&'static str> {
         ClipboardFormatId::CF_UNICODETEXT => Some(TEXT_UTF8),
         ClipboardFormatId::CF_TEXT => Some(TEXT_UTF8),
         ClipboardFormatId::CF_DIB | ClipboardFormatId::CF_DIBV5 => Some(PNG),
+        // FormatDataRequest carries only an id, not a name.
+        HTML_ID => Some(HTML),
         _ => None,
     }
 }

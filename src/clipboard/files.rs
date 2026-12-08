@@ -86,35 +86,113 @@ pub fn parse_uri_list(data: &[u8]) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// Stat each path into a [`FileEntry`]. Missing/unreadable files are skipped
-/// with a warning (a file may be deleted between copy and paste).
-pub fn entries_from_paths(paths: &[PathBuf]) -> Vec<FileEntry> {
-    let mut entries = Vec::with_capacity(paths.len());
-    for path in paths {
-        match std::fs::metadata(path) {
-            Ok(meta) => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                let last_write_time = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| unix_secs_to_filetime(d.as_secs()))
-                    .unwrap_or(0);
-                entries.push(FileEntry {
-                    name,
-                    path: Some(path.clone()),
-                    size: meta.len(),
-                    last_write_time,
-                    is_directory: meta.is_dir(),
-                });
-            }
-            Err(err) => {
-                tracing::warn!(path = %path.display(), error = %err, "skipping unavailable clipboard file");
-            }
+/// Max number of entries in one file copy (matches IronRDP's file-list cap).
+const MAX_FILE_COUNT: usize = 100_000;
+
+/// Wire-name length of an entry: `relative_path + '\' + name` in UTF-16 units.
+fn wire_name_len(entry: &FileEntry) -> usize {
+    match entry.relative_path.as_deref() {
+        Some(p) if !p.is_empty() => {
+            p.encode_utf16().count() + 1 + entry.name.encode_utf16().count()
         }
+        _ => entry.name.encode_utf16().count(),
+    }
+}
+
+/// An entry is sendable if the wire name fits and is not absolute. Filtering
+/// must happen BEFORE building the descriptor list, otherwise shifting indices
+/// would break subsequent FileContentsRequest responses.
+fn is_sendable(entry: &FileEntry) -> bool {
+    let wire = entry
+        .relative_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .unwrap_or(&entry.name);
+    !entry.name.is_empty() && wire_name_len(entry) <= 259 && !is_absolute_wire(wire)
+}
+
+/// Reject Unix/UNC/Windows-drive absolute names and traversal components.
+fn is_absolute_wire(wire: &str) -> bool {
+    wire.starts_with('/')
+        || wire.starts_with('\\')
+        || wire.starts_with("\\\\?\\")
+        || wire
+            .as_bytes()
+            .get(1)
+            .is_some_and(|&b| b == b':' && wire.as_bytes()[0].is_ascii_alphabetic())
+}
+
+/// Recursively collect one root into entries (pre-order: directory itself
+/// first, then its children). Symlinks are skipped to avoid cycles and escapes.
+fn collect_entry(path: &Path, name: String, relative: Option<String>, out: &mut Vec<FileEntry>) {
+    if out.len() >= MAX_FILE_COUNT {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        tracing::warn!(path = %path.display(), "skipping unavailable clipboard file");
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        tracing::debug!(path = %path.display(), "skipping symlink in clipboard file copy");
+        return;
+    }
+    let last_write_time = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| unix_secs_to_filetime(d.as_secs()))
+        .unwrap_or(0);
+    let entry = FileEntry {
+        name: name.clone(),
+        relative_path: relative.clone(),
+        path: Some(path.to_path_buf()),
+        size: if meta.is_dir() { 0 } else { meta.len() },
+        last_write_time,
+        is_directory: meta.is_dir(),
+    };
+    if !is_sendable(&entry) {
+        // A bad name means every descendant's wire name is also bad.
+        tracing::warn!(path = %path.display(), "skipping unrepresentable clipboard file");
+        return;
+    }
+    out.push(entry);
+    if !meta.is_dir() {
+        return;
+    }
+    let children_relative = match relative {
+        Some(p) => format!("{p}\\{name}"),
+        None => name,
+    };
+    let mut children: Vec<std::fs::DirEntry> = match std::fs::read_dir(path) {
+        Ok(rd) => rd.filter_map(|entry| entry.ok()).collect(),
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "cannot list clipboard directory");
+            return;
+        }
+    };
+    children.sort_by_key(|e| e.file_name());
+    for child in children {
+        let child_name = child.file_name().to_string_lossy().into_owned();
+        collect_entry(
+            &child.path(),
+            child_name,
+            Some(children_relative.clone()),
+            out,
+        );
+    }
+}
+
+/// Stat each path into [`FileEntry`] entries. Directories are expanded into a
+/// pre-order tree with wire-form relative paths; files stay at the root.
+/// Missing/unreadable paths are skipped with a warning.
+pub fn entries_from_paths(paths: &[PathBuf]) -> Vec<FileEntry> {
+    let mut entries = Vec::new();
+    for path in paths {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        collect_entry(path, name, None, &mut entries);
     }
     entries
 }
@@ -155,25 +233,54 @@ pub fn gnome_copied_files(paths: &[PathBuf]) -> Vec<u8> {
 }
 
 /// Convert a local [`FileEntry`] into an RDP `FileDescriptor` for the
-/// FileGroupDescriptorW list. Names are basenames only (no source paths).
+/// FileGroupDescriptorW list. The wire name is `relative_path\name`; the
+/// 259-unit limit applies to the combined string (per MS-RDPECLIP 2.2.5.2.3.1).
 pub fn to_rdp_descriptor(entry: &FileEntry) -> Result<RdpFileDescriptor> {
-    let name_len = entry.name.encode_utf16().count();
-    if name_len == 0 || name_len >= 260 {
+    if !is_sendable(entry) {
         return Err(Error::Clipboard {
             operation: "build an RDP file descriptor",
             reason: format!(
-                "file name is empty or exceeds 259 characters: {}",
+                "file name is empty, absolute, or exceeds 259 UTF-16 units: {}",
                 entry.name
             ),
         });
     }
-    let mut descriptor = RdpFileDescriptor::new(entry.name.clone())
-        .with_file_size(entry.size)
-        .with_last_write_time(entry.last_write_time);
+    let mut descriptor =
+        RdpFileDescriptor::new(entry.name.clone()).with_last_write_time(entry.last_write_time);
+    if let Some(relative) = entry.relative_path.as_deref().filter(|p| !p.is_empty()) {
+        descriptor = descriptor.with_relative_path(relative.to_string());
+    }
     if entry.is_directory {
         descriptor = descriptor.with_attributes(ClipboardFileAttributes::DIRECTORY);
+    } else {
+        descriptor = descriptor.with_file_size(entry.size);
     }
     Ok(descriptor)
+}
+
+/// Safely join a remote descriptor's `relative_path` + `name` under `base`.
+/// Rejects traversal, separators, NUL, and drive letters in every component.
+pub fn safe_remote_path(base: &Path, relative: Option<&str>, name: &str) -> Option<PathBuf> {
+    fn safe_component(component: &str) -> bool {
+        !component.is_empty()
+            && component != "."
+            && component != ".."
+            && !component.contains(['/', '\\', '\0', ':'])
+    }
+    let mut path = base.to_path_buf();
+    if let Some(relative) = relative.filter(|p| !p.is_empty()) {
+        for component in relative.split('\\') {
+            if !safe_component(component) {
+                return None;
+            }
+            path.push(component);
+        }
+    }
+    if !safe_component(name) {
+        return None;
+    }
+    path.push(name);
+    path.starts_with(base).then_some(path)
 }
 
 #[cfg(test)]
@@ -224,11 +331,51 @@ mod tests {
         let long = "a".repeat(260);
         let entry = FileEntry {
             name: long,
+            relative_path: None,
             path: None,
             size: 0,
             last_write_time: 0,
             is_directory: false,
         };
         assert!(to_rdp_descriptor(&entry).is_err());
+    }
+
+    #[test]
+    fn directory_tree_is_collected_with_relative_paths() {
+        let root = std::env::temp_dir().join(format!("cutefish-clip-test-{}", std::process::id()));
+        let sub = root.join("sub");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join("top.txt"), b"top").unwrap();
+        std::fs::write(sub.join("nested.txt"), b"nested").unwrap();
+        let entries = entries_from_paths(&[root.clone()]);
+        // Pre-order: root dir, then sorted children (sub dir, top.txt, nested).
+        assert_eq!(entries.len(), 4);
+        assert!(entries[0].is_directory);
+        assert_eq!(entries[0].name, root.file_name().unwrap().to_string_lossy());
+        assert_eq!(entries[0].relative_path, None);
+        let nested = entries.iter().find(|e| e.name == "nested.txt").unwrap();
+        let expected_relative = format!("{}\\sub", root.file_name().unwrap().to_string_lossy());
+        assert_eq!(
+            nested.relative_path.as_deref(),
+            Some(expected_relative.as_str())
+        );
+        let descriptor = to_rdp_descriptor(nested).unwrap();
+        assert_eq!(
+            descriptor.relative_path.as_deref(),
+            nested.relative_path.as_deref()
+        );
+        assert_eq!(descriptor.file_size, Some(6));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn safe_remote_path_rejects_traversal() {
+        let base = Path::new("/tmp/clipboard");
+        assert!(safe_remote_path(base, Some("a\\b"), "file.txt").is_some());
+        assert!(safe_remote_path(base, Some(".."), "file.txt").is_none());
+        assert!(safe_remote_path(base, Some("a\\..\\b"), "file.txt").is_none());
+        assert!(safe_remote_path(base, None, "a:b").is_none());
+        assert!(safe_remote_path(base, None, "../escape").is_none());
     }
 }
