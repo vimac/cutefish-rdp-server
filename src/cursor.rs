@@ -289,7 +289,7 @@ mod tests {
         );
         let mid = (15 * 30 + 5) * 4;
         assert_eq!(image.pixels[mid], 14);
-        let last = (29 * 30 + 0) * 4;
+        let last = (29 * 30) * 4;
         assert_eq!(image.pixels[last], 0);
         assert_eq!(image.pixels.len(), 30 * 30 * 4);
     }
