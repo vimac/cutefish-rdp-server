@@ -11,9 +11,14 @@ use crate::error::{Error, Result};
 pub struct Config {
     pub listen: SocketAddr,
     pub allow_lan: bool,
-    pub cert_dir: PathBuf,
+    /// Path of the TLS certificate (`cert.pem`); the key is read from
+    /// `key.pem` next to it. A missing pair is generated self-signed.
+    pub cert: PathBuf,
     pub username: String,
     pub password: String,
+    /// Path of a `username:password` credentials file. When set, it replaces
+    /// [`Self::username`] and [`Self::password`].
+    pub credentials: Option<PathBuf>,
     pub max_fps: u8,
     /// Monitor to capture, by wl_output name or 1-based index; `None` takes
     /// the first one.
@@ -46,9 +51,10 @@ impl Config {
                 .parse()
                 .expect("hardcoded loopback address is valid"),
             allow_lan: false,
-            cert_dir: PathBuf::from("/tmp/cutefish-rdp-server"),
+            cert: PathBuf::from("/tmp/cutefish-rdp-server/cert.pem"),
             username: String::new(),
             password: String::new(),
+            credentials: None,
             max_fps: 10,
             output: None,
             clipboard_max_bytes: DEFAULT_CLIPBOARD_MAX_BYTES,
@@ -67,15 +73,14 @@ impl Config {
                 })?;
         }
         config.allow_lan = env::var_os("CUTEFISH_RDP_ALLOW_LAN").is_some_and(|v| v == "1");
-        if let Some(value) = env::var_os("CUTEFISH_RDP_CERT_DIR") {
-            config.cert_dir = PathBuf::from(value);
+        if let Some(value) = env::var_os("CUTEFISH_RDP_CERT") {
+            config.cert = PathBuf::from(value);
         }
-        config.username = env::var("CUTEFISH_RDP_USER").map_err(|_| Error::RdpConfig {
-            reason: "CUTEFISH_RDP_USER must be set",
-        })?;
-        config.password = env::var("CUTEFISH_RDP_PASSWORD").map_err(|_| Error::RdpConfig {
-            reason: "CUTEFISH_RDP_PASSWORD must be set",
-        })?;
+        config.username = env::var("CUTEFISH_RDP_USER").unwrap_or_default();
+        config.password = env::var("CUTEFISH_RDP_PASSWORD").unwrap_or_default();
+        config.credentials = env::var_os("CUTEFISH_RDP_CREDENTIALS")
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty());
         if let Some(value) = env::var_os("CUTEFISH_RDP_MAX_FPS") {
             config.max_fps = value
                 .to_string_lossy()
@@ -122,9 +127,12 @@ impl Config {
 
     fn validate_listener(&self) -> Result<()> {
         self.validate()?;
-        if self.username.is_empty() || self.password.is_empty() {
+        // A credentials file replaces the single pair; it takes priority when
+        // both are set.
+        let has_pair = !self.username.is_empty() && !self.password.is_empty();
+        if !has_pair && self.credentials.is_none() {
             return Err(Error::RdpConfig {
-                reason: "CUTEFISH_RDP_USER and CUTEFISH_RDP_PASSWORD must both be set",
+                reason: "set CUTEFISH_RDP_CREDENTIALS, or both CUTEFISH_RDP_USER and CUTEFISH_RDP_PASSWORD".into(),
             });
         }
         if !(1..=60).contains(&self.max_fps) {

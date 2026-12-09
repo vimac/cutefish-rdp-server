@@ -51,7 +51,7 @@ pub enum Error {
     InvalidConfig { reason: String },
 
     #[error("RDP configuration error: {reason}")]
-    RdpConfig { reason: &'static str },
+    RdpConfig { reason: String },
 
     #[error("TLS certificate setup failed: {detail}")]
     Tls { detail: String },

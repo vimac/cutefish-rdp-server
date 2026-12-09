@@ -114,13 +114,15 @@ impl Session {
                 name: "WAYLAND_DISPLAY",
                 hint: "cutefish-0",
             })?;
+        // The session normally sets XDG_RUNTIME_DIR itself; a launcher that
+        // does not (a systemd user unit, say) still points at the same place
+        // for its own uid, which is what the variable's definition says.
         let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
-            .ok_or(Error::MissingEnvironment {
-                name: "XDG_RUNTIME_DIR",
-                hint: "/run/user/1000",
-            })?;
+            .unwrap_or_else(|| {
+                PathBuf::from("/run/user").join(unsafe { libc::getuid() }.to_string())
+            });
         let socket = if PathBuf::from(&display).is_absolute() {
             PathBuf::from(&display)
         } else {
