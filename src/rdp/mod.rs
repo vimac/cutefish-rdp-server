@@ -82,12 +82,9 @@ pub fn build(
             }),
         }]))
         .build();
-    let variants = credential_variants(&config.username, &config.password);
+    let (variants, validator) = credentials_setup(config)?;
     server.set_credential_list(variants);
-    server.set_credential_validator(Some(Arc::new(CredentialCheck {
-        username: config.username.clone(),
-        password: config.password.clone(),
-    })));
+    server.set_credential_validator(Some(validator));
     Ok(server)
 }
 
@@ -96,15 +93,18 @@ pub fn desktop_size(width: u16, height: u16) -> DesktopSize {
 }
 
 fn ensure_identity(config: &Config) -> Result<(PathBuf, PathBuf)> {
-    let cert = config.cert_dir.join("cert.pem");
-    let key = config.cert_dir.join("key.pem");
+    let cert = config.cert.clone();
+    let key = cert.with_file_name("key.pem");
     match (cert.exists(), key.exists()) {
         (true, true) => return Ok((cert, key)),
         (false, false) => {}
         _ => {
             return Err(Error::RdpConfig {
-                reason:
-                    "only one of cert.pem and key.pem exists; remove the directory to regenerate",
+                reason: format!(
+                    "only one of {} and {} exists; remove one to regenerate both",
+                    cert.display(),
+                    key.display()
+                ),
             });
         }
     }
@@ -124,9 +124,12 @@ fn ensure_identity(config: &Config) -> Result<(PathBuf, PathBuf)> {
     let certified = rcgen::generate_simple_self_signed(names).map_err(|err| Error::Tls {
         detail: err.to_string(),
     })?;
-    std::fs::create_dir_all(&config.cert_dir).map_err(|err| Error::System {
-        operation: "create TLS certificate directory",
-        detail: err.to_string(),
+    let directory = cert.parent().ok_or_else(|| Error::RdpConfig {
+        reason: format!("{} has no parent directory", cert.display()),
+    })?;
+    std::fs::create_dir_all(directory).map_err(|err| Error::System {
+        operation: "create the TLS certificate directory",
+        detail: format!("{}: {err}", directory.display()),
     })?;
     std::fs::write(&cert, certified.cert.pem()).map_err(|err| Error::System {
         operation: "write TLS certificate",
@@ -149,6 +152,38 @@ fn ensure_identity(config: &Config) -> Result<(PathBuf, PathBuf)> {
 struct CredentialCheck {
     username: String,
     password: String,
+}
+
+/// Validates against the encrypted credentials file. The file is read for
+/// every connection, so edits apply without a restart; a failure to read it
+/// is a backend error, not a rejection.
+struct CredentialsFileCheck {
+    path: PathBuf,
+}
+
+#[async_trait]
+impl CredentialValidator for CredentialsFileCheck {
+    async fn validate(
+        &self,
+        credentials: &Credentials,
+    ) -> std::result::Result<CredentialDecision, CredentialValidationError> {
+        tracing::info!(
+            username = %credentials.username,
+            domain = ?credentials.domain,
+            "RDP credential received"
+        );
+        let file =
+            crate::credentials::read(&self.path, &crate::credentials::key_path(&self.path, None))
+                .map_err(CredentialValidationError::new)?;
+        let decision =
+            if crate::credentials::verify(&file, &credentials.username, &credentials.password) {
+                CredentialDecision::Accept
+            } else {
+                tracing::warn!(username = %credentials.username, "RDP credential rejected");
+                CredentialDecision::Reject
+            };
+        Ok(decision)
+    }
 }
 
 #[async_trait]
@@ -178,9 +213,10 @@ impl CredentialValidator for CredentialCheck {
 
 /// RDP clients often send the username with a host or domain prefix
 /// (`DOMAIN\user`, `user@host`). Seed a set of variants derived from the
-/// local hostname so that [`CredentialCheck`]'s bare-username match covers
-/// these common spellings.
-fn credential_variants(username: &str, password: &str) -> Vec<Credentials> {
+/// local hostname so that the bare-username match covers these common
+/// spellings. CredSSP only checks the first entry, so the first user comes
+/// first.
+fn credential_variants(entries: &[crate::credentials::Entry]) -> Vec<Credentials> {
     let hostname = std::fs::read_to_string("/etc/hostname")
         .map(|value| value.trim().to_string())
         .unwrap_or_default();
@@ -191,27 +227,52 @@ fn credential_variants(username: &str, password: &str) -> Vec<Credentials> {
     }
 
     let mut variants = Vec::new();
-    for domain in &domains {
-        variants.push(Credentials {
-            username: username.to_string(),
-            password: password.to_string(),
-            domain: domain.clone(),
-        });
-    }
-    for domain in &domains {
-        let Some(domain) = domain else { continue };
-        variants.push(Credentials {
-            username: format!("{domain}\\{username}"),
-            password: password.to_string(),
-            domain: None,
-        });
-        variants.push(Credentials {
-            username: format!("{username}@{domain}"),
-            password: password.to_string(),
-            domain: None,
-        });
+    for entry in entries {
+        for domain in &domains {
+            variants.push(Credentials {
+                username: entry.username.clone(),
+                password: entry.password.clone(),
+                domain: domain.clone(),
+            });
+        }
+        for domain in &domains {
+            let Some(domain) = domain else { continue };
+            variants.push(Credentials {
+                username: format!("{domain}\\{}", entry.username),
+                password: entry.password.clone(),
+                domain: None,
+            });
+            variants.push(Credentials {
+                username: format!("{}@{domain}", entry.username),
+                password: entry.password.clone(),
+                domain: None,
+            });
+        }
     }
     variants
+}
+
+/// The credentials to accept: the encrypted file when set, the single
+/// `USER`/`PASSWORD` pair otherwise.
+fn credentials_setup(config: &Config) -> Result<(Vec<Credentials>, Arc<dyn CredentialValidator>)> {
+    if let Some(path) = config.credentials.as_ref() {
+        let entries = crate::credentials::read(path, &crate::credentials::key_path(path, None))?;
+        if let Err(err) = crate::credentials::warn_if_writable(path) {
+            tracing::warn!(error = %err, "the credentials file should be readable only by its owner");
+        }
+        let variants = credential_variants(&entries);
+        let validator = CredentialsFileCheck { path: path.clone() };
+        return Ok((variants, Arc::new(validator)));
+    }
+    let variants = credential_variants(&[crate::credentials::Entry {
+        username: config.username.clone(),
+        password: config.password.clone(),
+    }]);
+    let validator = CredentialCheck {
+        username: config.username.clone(),
+        password: config.password.clone(),
+    };
+    Ok((variants, Arc::new(validator)))
 }
 
 #[cfg(test)]

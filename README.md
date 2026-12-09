@@ -30,20 +30,71 @@ Start it inside the graphical session it captures:
 
 ```bash
 WAYLAND_DISPLAY=cutefish-0 \
-XDG_RUNTIME_DIR=/run/user/1000 \
 CUTEFISH_RDP_USER=<username> \
 CUTEFISH_RDP_PASSWORD=<password> \
 cutefish-rdp-server
 ```
 
-| Variable | Meaning |
+`XDG_RUNTIME_DIR` is only needed when your launcher does not set it; the
+server falls back to `/run/user/<uid>`.
+
+### Credentials
+
+Two accepted sources; the file wins when both are set.
+
+- Environment variables `CUTEFISH_RDP_USER` / `CUTEFISH_RDP_PASSWORD` —
+  one user, plain on the command line or unit file.
+- An encrypted credentials file — several users, no secrets in the
+  environment:
+
+  ```bash
+  cutefish-rdp-server credentials /var/lib/cutefish-rdp/credentials add <username>
+  cutefish-rdp-server credentials /var/lib/cutefish-rdp/credentials list
+  cutefish-rdp-server credentials /var/lib/cutefish-rdp/credentials remove <username>
+  ```
+
+  `add` prompts for the password without echoing. The file is written
+  AES-256-GCM-encrypted; a 32-byte key file is generated next to it
+  (`credentials.key`, mode `0600`) on first use. Keep both files private:
+  the encryption protects a leaked or synced-away file, not a process
+  running as the same user, because the key lives on the same machine.
+  Edits apply without restarting the server.
+
+  NLA (CredSSP) verifies the password the client sends, so the server
+  needs the passwords in plain text in memory. The first user in the file
+  is offered to CredSSP; every user works over a non-NLA logon too.
+
+### TLS certificate
+
+On first start the server generates a self-signed certificate and writes
+it next to its key:
+
+- `CUTEFISH_RDP_CERT` — path of the certificate file,
+  default `/tmp/cutefish-rdp-server/cert.pem`; `key.pem` is written to
+  the same directory with mode `0600`.
+
+To bring your own certificate, place `cert.pem` and `key.pem` there
+yourself, or generate a pair with OpenSSL:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+    -keyout /var/lib/cutefish-rdp/key.pem \
+    -out /var/lib/cutefish-rdp/cert.pem \
+    -subj "/CN=$(hostname -f)"
+```
+
+### Variables
+
+| Variable | Meaning, default |
 |---|---|
-| `CUTEFISH_RDP_USER` / `CUTEFISH_RDP_PASSWORD` | Required. RDP/NLA credentials. |
+| `CUTEFISH_RDP_USER` / `CUTEFISH_RDP_PASSWORD` | One RDP user; required unless `CUTEFISH_RDP_CREDENTIALS` is set. |
+| `CUTEFISH_RDP_CREDENTIALS` | Encrypted multi-user credentials file; takes priority over the pair above. Its key file defaults to `credentials.key` next to it. |
 | `CUTEFISH_RDP_LISTEN` | Listen address, default `127.0.0.1:3389`. |
-| `CUTEFISH_RDP_ALLOW_LAN` | Set to `1` to allow non-loopback listening. |
-| `CUTEFISH_RDP_CERT_DIR` | Directory for the self-signed certificate; the key is written with mode `0600`. |
+| `CUTEFISH_RDP_ALLOW_LAN` | Off by default; set to `1` to allow non-loopback listening. |
+| `CUTEFISH_RDP_CERT` | Certificate file path, default `/tmp/cutefish-rdp-server/cert.pem`. A missing pair is generated self-signed. |
 | `CUTEFISH_RDP_MAX_FPS` | Capture frame rate cap, 1–60, default 10. |
-| `CUTEFISH_RDP_OUTPUT` | Monitor to capture: a `wl_output` name such as `HDMI-A-1`, or a 1-based index. |
+| `CUTEFISH_RDP_OUTPUT` | Monitor to capture: a `wl_output` name such as `HDMI-A-1`, or a 1-based index; default the first monitor. |
+| `CUTEFISH_RDP_CLIPBOARD_MAX` | Clipboard payload limit in bytes, default 20 MiB; accepts 1 MiB–4 GiB. |
 | `CUTEFISH_RDP_LOG` | `tracing` filter, default `info`. |
 
 A tray icon (StatusNotifierItem) lets you start/stop the service and switch
