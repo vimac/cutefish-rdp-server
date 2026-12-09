@@ -74,9 +74,14 @@ RDP client (mstsc / Microsoft RD / FreeRDP)
 系统指针位图在启动时从已安装的 Xcursor 主题读取（不把第三方受许可证约束的
 美术资源复制进仓库）；解析结果作为领域类型交给 rdp/。
 
-clipboard/（src/clipboard/）：剪贴板领域类型、MIME ↔ RDP 格式 adapter、两侧 bridge
-rdp/clipboard/：CLIPRDR backend + factory（实现 IronRDP CliprdrBackend）
-wayland/clipboard/：wlr-data-control-v1 客户端（独立线程，wl_display 不跨线程）
+clipboard/（src/clipboard/）：剪贴板领域类型（`mod.rs`：RDP→本地的 `Content`、本地文件条目）、
+  MIME ↔ RDP 格式的唯一映射表（`mime.rs`）、载荷编解码（`adapter.rs`）、
+  URI/路径/描述符互转（`files.rs`）、两侧 bridge（`bridge.rs`）
+rdp/clipboard/：CLIPRDR backend + factory（`backend.rs`、`factory.rs`）、粘贴状态机
+  （`incoming.rs`：决定向客户端取哪些格式（含文件列表），按序配对响应，超时作废未答的
+  请求）、客户端文件下载（`download.rs`，状态每连接一份；剪贴板变化即作废下载）
+wayland/clipboard/：wlr-data-control-v1 客户端（独立线程，wl_display 不跨线程）；
+  `selection.rs` 跟踪哪个 offer 是剪贴板 selection，`transfer.rs` 是管道读写的非阻塞泵与超时
 tray/（src/tray.rs）：托盘图标（StatusNotifierItem），提供服务启动/停止与退出
 frame.rs：只保留最新帧的槽位，Wayland worker 与 RDP 层共享
 ```
@@ -84,17 +89,30 @@ frame.rs：只保留最新帧的槽位，Wayland worker 与 RDP 层共享
 **数据流不跨层反向调用**：`rdp/` 只消费 `capture/` 的帧和 `input/` 的接口；
 Wayland 相关类型不得出现在 `rdp/` 的公开 API 中。
 
+剪贴板的三个平台约束（改动 clipboard 相关代码前必读）：
+- `data_offer` 同时用于 `selection` 和 `primary_selection`：只有随后的 `selection` 事件
+  才说明一个 offer 属于剪贴板；主选区（划选的文字）绝不能进入剪贴板状态。
+- cutefish-services 会读取并重新发布每一个新 selection：远端内容发布时附带
+  `application/x-cutefish-clipboard`，否则同一内容会被重新发布一次，看起来像新的本地复制。
+- 剪贴板管道的对端可能是非阻塞的、也可能随时停止读取：读写都只能由 worker 的 poll 循环
+  非阻塞地推进，任何读写都不得在 Wayland 事件循环里阻塞等待。我们自己的读端是非阻塞的；
+  交给数据提供方的写端保持阻塞，对方才能以普通 `write_all` 写入超过管道缓冲的数据。
+- 剪贴板载荷有统一上限（`config.clipboard_max_bytes`，默认 20 MiB，环境变量
+  `CUTEFISH_RDP_CLIPBOARD_MAX` 调整，范围 1 MiB–2 GiB）：本地读入、远端格式数据、
+  单个下载文件、下载总量与对外文件广告各自不得超过它。大载荷会挤占与显示更新
+  共用同一 RDP 连接的带宽，因此默认值必须保持小。
+
 ## 4. 模块边界与领域
 
 | 目录 | 唯一职责 | 允许依赖 | 禁止 |
 |---|---|---|---|
-| `src/rdp/` | RDP 连接、认证、图形更新、输入与剪贴板事件接收（`mod.rs` 服务器构建与凭据，`display.rs` 显示更新，`gfx.rs` EGFX 编码与推流，`input.rs` 输入翻译，`clipboard/` CLIPRDR backend+factory） | `ironrdp-server`, `ironrdp-cliprdr`, `ironrdp-cliprdr-format`, `wayland::capture`, `wayland::input`, `clipboard` 的领域类型, `frame`, `cursor` | Wayland API、D-Bus、直接文件 I/O |
-| `src/clipboard/` | 剪贴板领域类型（`clipboard.rs`），MIME ↔ RDP 格式的唯一映射表与 adapter（`mime.rs`），RDP backend ↔ Wayland worker 的领域桥（`bridge.rs`） | `ironrdp-cliprdr` 的类型, `tokio` | Wayland API、IronRDP 会话状态 |
+| `src/rdp/` | RDP 连接、认证、图形更新、输入与剪贴板事件收发（`mod.rs` 服务器构建与凭据，`display.rs` 显示更新，`gfx.rs` EGFX 编码与推流，`input.rs` 输入翻译，`clipboard/` CLIPRDR backend、粘贴状态机与客户端文件下载） | `ironrdp-server`, `ironrdp-cliprdr`, `ironrdp-cliprdr-format`, `wayland::capture`, `wayland::input`, `clipboard` 的领域类型, `frame`, `cursor`；文件传输可用 `std::fs`/`tokio::fs` | Wayland API、D-Bus、`clipboard/` 之外的直接文件 I/O |
+| `src/clipboard/` | 剪贴板领域类型（`mod.rs`），MIME ↔ RDP 格式的唯一映射表（`mime.rs`），载荷编解码（`adapter.rs`），URI/路径与 RDP 描述符互转、本地文件枚举（`files.rs`），RDP backend ↔ Wayland worker 的领域桥（`bridge.rs`） | `ironrdp-cliprdr` 与 `ironrdp-cliprdr-format` 的类型, `image`, `std::fs`（仅 `files.rs`）, `tokio`（仅 `bridge.rs`） | Wayland API、IronRDP 会话状态 |
 | `src/frame.rs` | 只保留最新帧的 `FrameSlot`，Wayland worker 与 RDP 层的桥接 | `wayland::capture`, `tokio` | Wayland API、RDP 类型 |
 | `src/cursor.rs` | 启动时读取系统 Xcursor 主题并生成 RDP 指针领域类型 | `std::fs`, `ironrdp-server` 的指针类型 | Wayland API、RDP 会话状态 |
 | `src/tray.rs` | 通过 StatusNotifierItem 暴露托盘图标和服务控制命令 | `ksni`（SNI D-Bus 客户端）、`tokio` | Wayland API、RDP 协议细节 |
 | `src/i18n.rs` | 按系统 locale（LC_ALL → LC_MESSAGES → LANG）选择中英界面文本 | `std::env` | 直接硬编码界面字符串 |
-| `src/wayland/` | 连接 compositor、枚举 global 与全部 wl_output、按名称/序号选择捕获目标（`mod.rs`）；`protocol.rs` 为私有协议 codegen；`capture/`、`input/`、`clipboard/` 为各领域子模块 | `wayland-client`, `protocols/` | RDP 类型 |
+| `src/wayland/` | 连接 compositor、枚举 global 与全部 wl_output、按名称/序号选择捕获目标（`mod.rs`）；`protocol.rs` 为私有协议 codegen；`capture/`、`input/`、`clipboard/` 为各领域子模块（`clipboard/selection.rs` 只跟踪剪贴板 selection，`clipboard/transfer.rs` 让管道读写不阻塞事件循环） | `wayland-client`, `protocols/`, `libc`（管道与 poll）, `clipboard` 的领域类型与 `mime` | RDP 类型、`clipboard::adapter` |
 | `src/config.rs` | 解析并校验配置；缺项即报错 | `serde` | 默认值掩盖错误 |
 | `src/error.rs` | 统一错误类型与上下文 | `thiserror` | 字符串裸 `Err` |
 | `src/logging.rs` | 初始化 tracing，统一字段 | `tracing` | 在库模块里初始化 subscriber |
@@ -139,7 +157,9 @@ Wayland 相关类型不得出现在 `rdp/` 的公开 API 中。
 ## 8. 路线图
 
 已完成：Wayland 捕获、EGFX/NSCodec 图形、输入注入、系统指针、
-显示器枚举与切换、托盘、i18n。
+显示器枚举与切换、托盘、i18n、剪贴板同步（文字、HTML、图片、文件与目录树，双向，
+含 `CAN_LOCK_CLIPDATA`：对端 Lock 后旧文件选择继续可服务，Unlock 释放）。
 
-计划中：剪贴板同步（CLIPRDR ↔ data-control）、systemd user 单元、
-damage tracking、DMA-BUF、多显示器拼接、动态分辨率。
+不做：超过剪贴板上限（默认 20 MiB，可调至 2 GiB）的载荷——文件内容协议的
+  范围计数是 u32，且大传输会挤占显示流带宽。
+计划中：systemd user 单元、damage tracking、DMA-BUF、多显示器拼接、动态分辨率。

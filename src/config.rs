@@ -18,7 +18,24 @@ pub struct Config {
     /// Monitor to capture, by wl_output name or 1-based index; `None` takes
     /// the first one.
     pub output: Option<String>,
+    /// Largest clipboard payload accepted, in either direction: one format
+    /// read or data response, one downloaded file, and a whole downloaded or
+    /// advertised file selection are each held to this size. Big payloads
+    /// would crowd out the display update stream they share the RDP
+    /// connection with, which is why the default is small.
+    pub clipboard_max_bytes: u64,
 }
+
+/// Largest clipboard payload accepted by default.
+pub const DEFAULT_CLIPBOARD_MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Above this, RDP clipboard transfer stops being practical: the file
+/// contents protocol counts ranges in u32 and the payloads share the
+/// connection with the display stream.
+pub const MAX_CLIPBOARD_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Below this, the clipboard could not carry even a small screenshot.
+pub const MIN_CLIPBOARD_MAX_BYTES: u64 = 1024 * 1024;
 
 impl Config {
     /// Probe mode needs no RDP credentials; they are only required to listen.
@@ -33,6 +50,7 @@ impl Config {
             password: String::new(),
             max_fps: 10,
             output: None,
+            clipboard_max_bytes: DEFAULT_CLIPBOARD_MAX_BYTES,
         }
     }
 
@@ -43,7 +61,8 @@ impl Config {
                 .to_string_lossy()
                 .parse()
                 .map_err(|_| Error::InvalidConfig {
-                    reason: "CUTEFISH_RDP_LISTEN must be a socket address like 127.0.0.1:3389",
+                    reason: "CUTEFISH_RDP_LISTEN must be a socket address like 127.0.0.1:3389"
+                        .into(),
                 })?;
         }
         config.allow_lan = env::var_os("CUTEFISH_RDP_ALLOW_LAN").is_some_and(|v| v == "1");
@@ -61,12 +80,30 @@ impl Config {
                 .to_string_lossy()
                 .parse()
                 .map_err(|_| Error::InvalidConfig {
-                    reason: "CUTEFISH_RDP_MAX_FPS must be a number between 1 and 60",
+                    reason: "CUTEFISH_RDP_MAX_FPS must be a number between 1 and 60".into(),
                 })?;
         }
         config.output = env::var_os("CUTEFISH_RDP_OUTPUT")
             .map(|value| value.to_string_lossy().trim().to_string())
             .filter(|value| !value.is_empty());
+        if let Some(value) = env::var_os("CUTEFISH_RDP_CLIPBOARD_MAX") {
+            let parsed = value.to_string_lossy().trim().parse::<u64>().map_err(|_| {
+                Error::InvalidConfig {
+                    reason: "CUTEFISH_RDP_CLIPBOARD_MAX must be a number of bytes".into(),
+                }
+            })?;
+            if !(MIN_CLIPBOARD_MAX_BYTES..=MAX_CLIPBOARD_MAX_BYTES).contains(&parsed) {
+                return Err(Error::InvalidConfig {
+                    reason: format!(
+                        "CUTEFISH_RDP_CLIPBOARD_MAX must be between {} and {} bytes; the default is {}",
+                        MIN_CLIPBOARD_MAX_BYTES,
+                        MAX_CLIPBOARD_MAX_BYTES,
+                        DEFAULT_CLIPBOARD_MAX_BYTES
+                    ),
+                });
+            }
+            config.clipboard_max_bytes = parsed;
+        }
         config.validate_listener()?;
         Ok(config)
     }
@@ -75,7 +112,8 @@ impl Config {
         if !self.allow_lan && !self.listen.ip().is_loopback() {
             return Err(Error::InvalidConfig {
                 reason:
-                    "non-loopback listen address requires CUTEFISH_RDP_ALLOW_LAN=1 and a password",
+                    "non-loopback listen address requires CUTEFISH_RDP_ALLOW_LAN=1 and a password"
+                        .into(),
             });
         }
         Ok(())
@@ -90,7 +128,7 @@ impl Config {
         }
         if !(1..=60).contains(&self.max_fps) {
             return Err(Error::InvalidConfig {
-                reason: "CUTEFISH_RDP_MAX_FPS must be between 1 and 60",
+                reason: "CUTEFISH_RDP_MAX_FPS must be between 1 and 60".into(),
             });
         }
         Ok(())
@@ -125,5 +163,10 @@ mod tests {
             config.validate_listener(),
             Err(Error::RdpConfig { .. })
         ));
+    }
+
+    #[test]
+    fn clipboard_max_defaults_to_twenty_mib() {
+        assert_eq!(Config::for_probe().clipboard_max_bytes, 20 * 1024 * 1024);
     }
 }

@@ -21,6 +21,7 @@ use ironrdp::server::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use self::clipboard::ClipboardFactory;
+pub use self::clipboard::DownloadStore;
 use self::gfx::{EventSender, GfxFactory};
 use self::input::InputHandler;
 use crate::clipboard::bridge::Client;
@@ -32,7 +33,7 @@ use display::Display;
 
 /// Build a not-yet-running RDP server. The caller owns the server, takes its
 /// [`RdpServer::handle`] and awaits `run()`; the tray start/stop depends on
-/// this separation.
+/// this separation. `downloads` is where files the client copies are fetched to.
 pub fn build(
     config: &Config,
     size: DesktopSize,
@@ -40,6 +41,7 @@ pub fn build(
     input_tx: UnboundedSender<InputEvent>,
     frames: Arc<FrameSlot>,
     clipboard: Client,
+    downloads: Arc<DownloadStore>,
 ) -> Result<RdpServer> {
     let (cert, key) = ensure_identity(config)?;
     let identity = TlsIdentityCtx::init_from_paths(&cert, &key).map_err(|err| Error::Tls {
@@ -63,7 +65,11 @@ pub fn build(
         .with_input_handler(InputHandler { tx: input_tx })
         .with_display_handler(display)
         .with_gfx_factory(Some(Box::new(GfxFactory { sender: gfx_sender })))
-        .with_cliprdr_factory(Some(Box::new(ClipboardFactory::new(clipboard))))
+        .with_cliprdr_factory(Some(Box::new(ClipboardFactory::new(
+            clipboard,
+            downloads,
+            config.clipboard_max_bytes,
+        ))))
         // Windows App requires the server to advertise NSCodec; offering only
         // RemoteFX/QOI fails PopulateCacCodecCaps and renders a black screen.
         // Frames are sent as plain bitmap updates.

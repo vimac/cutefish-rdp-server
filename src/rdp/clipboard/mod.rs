@@ -4,52 +4,104 @@
 mod backend;
 mod download;
 mod factory;
+mod incoming;
 
-pub use factory::ClipboardFactory;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::time::Duration;
 
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
-
-use ironrdp_cliprdr::pdu::{FileContentsResponse, FileDescriptor};
 use ironrdp_server::ServerEvent;
 use tokio::sync::mpsc;
 
-use crate::clipboard::bridge::Client;
+use crate::error::{Error, Result};
 
-/// Private directory for files downloaded from the RDP client. Uses the XDG
-/// runtime dir so it disappears on reboot and never lands in home storage.
-pub fn download_dir() -> PathBuf {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    runtime.join("cutefish-rdp-server").join("clipboard-files")
+pub use factory::ClipboardFactory;
+
+/// The RDP server's event queue, installed once per server by `RdpServer`.
+pub(super) type EventSender = Arc<OnceLock<mpsc::UnboundedSender<ServerEvent>>>;
+
+/// Where files the RDP client copies are downloaded.
+///
+/// The directory lives under the XDG runtime dir, which is tmpfs: downloads
+/// occupy RAM while they exist and vanish with the session instead of
+/// outliving it on disk. That is why their total size is bounded.
+#[derive(Debug)]
+pub struct DownloadStore {
+    root: PathBuf,
+    root_text: String,
+    next_id: AtomicU64,
 }
 
-/// Forward an incoming FileContentsResponse to the download state machine.
-pub fn handle_file_contents_response(response: &FileContentsResponse<'_>) {
-    download::on_response(response);
-}
+impl DownloadStore {
+    pub fn new(runtime_dir: &Path) -> Result<Self> {
+        let root = runtime_dir
+            .join("cutefish-rdp-server")
+            .join("clipboard-files");
+        let root_text = root
+            .to_str()
+            .map(str::to_string)
+            .ok_or_else(|| Error::Clipboard {
+                operation: "locate the clipboard download directory",
+                reason: format!("{} is not valid UTF-8", root.display()),
+            })?;
+        Ok(Self {
+            root,
+            root_text,
+            next_id: AtomicU64::new(0),
+        })
+    }
 
-/// Start downloading the file list an RDP client just copied.
-pub fn start_incoming_download(
-    events: Arc<OnceLock<mpsc::UnboundedSender<ServerEvent>>>,
-    files: &[FileDescriptor],
-    clip_data_id: Option<u32>,
-    client: Client,
-) {
-    download::start(events, files, clip_data_id, client);
-}
+    /// The download directory as the IronRDP core wants to know it.
+    pub fn path(&self) -> &str {
+        &self.root_text
+    }
 
-/// Remove stale download directories left by previous sessions.
-#[allow(dead_code)]
-pub fn cleanup_downloads() {
-    let dir = download_dir();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
+    /// Remove what earlier runs left behind. Blocking; meant for startup.
+    pub fn sweep(&self) {
+        let entries = match std::fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                tracing::warn!(path = %self.root.display(), error = %err, "cannot list leftover clipboard downloads");
+                return;
+            }
+        };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
-                let _ = std::fs::remove_dir_all(&path);
+            if !path.is_dir() {
+                continue;
+            }
+            if let Err(err) = std::fs::remove_dir_all(&path) {
+                tracing::warn!(path = %path.display(), error = %err, "cannot remove a leftover clipboard download");
             }
         }
+    }
+
+    /// A not yet existing directory for one downloaded file selection.
+    fn new_dir(&self) -> PathBuf {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.root.join(format!("recv-{id}"))
+    }
+
+    /// Remove `dir` once `grace` has passed: a local file manager may still be
+    /// pasting from it.
+    fn remove_after(&self, dir: PathBuf, grace: Duration) {
+        // Outside the runtime, which only happens at shutdown, nothing pastes
+        // from the directory any more.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        runtime.spawn(async move {
+            tokio::time::sleep(grace).await;
+            match tokio::fs::remove_dir_all(&dir).await {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!(path = %dir.display(), error = %err, "cannot remove a replaced clipboard download");
+                }
+                _ => {}
+            }
+        });
     }
 }

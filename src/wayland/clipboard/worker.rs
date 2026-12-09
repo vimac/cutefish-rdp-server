@@ -1,13 +1,19 @@
 //! The clipboard worker's Wayland event loop. One OS thread, one wl_display.
+//!
+//! The loop polls the Wayland connection together with every clipboard pipe in
+//! flight, so commands stay responsive and no transfer can block the queue
+//! that delivers the other end's progress. Event handling itself lives in the
+//! trackers of [`super::selection`] and the pumps of [`super::transfer`].
 
-use std::os::fd::AsRawFd;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, oneshot};
+use wayland_client::backend::WaylandError;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
-use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_client::protocol::{wl_registry::WlRegistry, wl_seat::WlSeat};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
     zwlr_data_control_manager_v1::{self, ZwlrDataControlManagerV1},
@@ -16,70 +22,94 @@ use wayland_protocols_wlr::data_control::v1::client::{
 };
 
 use crate::clipboard::bridge::{Command, Event};
-use crate::clipboard::{DataResponse, Selection};
+use crate::clipboard::mime;
+use crate::clipboard::{Content, ReadData};
 use crate::error::{Error, Result};
 use crate::wayland::Session;
 
-use super::selection::{
-    bind_device, selection_from_formats, start_receive, RemoteSelection, MAX_TRANSFER_BYTES,
-};
+use super::selection::{LoopbackGuard, SelectionTracker};
+use super::transfer::{self, PipeRead, PipeWrite, ReadOutcome, TRANSFER_TIMEOUT};
 
+/// How long the loop waits for events when nothing is in flight.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
-/// A hung clipboard owner must not keep the worker's fd and reply slot forever.
-/// Slightly longer than the RDP side's REPLY_TIMEOUT so a normal slow owner
-/// still wins the race.
-const READ_DEADLINE: Duration = Duration::from_secs(8);
-
-/// An in-flight offer read, driven by the event loop (never synchronously).
+/// Cap on one clipboard read, in bytes: the configured clipboard maximum.
+type TransferLimit = usize;
+/// An offer read in progress.
 struct PendingRead {
-    fd: i32,
-    data: Vec<u8>,
-    /// The MIME actually read (may differ from requested for image aliases).
+    pipe: PipeRead,
     mime_type: String,
-    /// Wall-clock deadline; expired reads are failed and their fd closed.
-    deadline: Instant,
-    /// Set on overflow/read error so we reply None instead of empty data.
-    failed: bool,
-    reply: tokio::sync::oneshot::Sender<Option<DataResponse>>,
+    reply: oneshot::Sender<Result<ReadData>>,
+}
+
+/// A `send` request being answered.
+struct PendingWrite {
+    pipe: PipeWrite,
 }
 
 /// Wayland protocol state owned entirely by the worker thread.
 pub struct State {
-    /// Data device used to publish our own selection to the compositor.
-    device: Option<ZwlrDataControlDeviceV1>,
-    remote: RemoteSelection,
-    /// A source we published; kept alive until the compositor cancels it.
-    published: Option<PublishedSource>,
-    /// Notifies the RDP side when the local selection changes.
-    events: mpsc::UnboundedSender<Event>,
-    /// Set when we publish a selection; the resulting Selection event (incl.
-    /// the clipboard service adding its marker) is our own loopback and must
-    /// not trigger a fresh advertisement.
-    loopback_pending: bool,
-    /// Reads in progress; polled alongside the Wayland connection.
-    pending_reads: Vec<PendingRead>,
+    device: ZwlrDataControlDeviceV1,
+    tracker: SelectionTracker<ZwlrDataControlOfferV1>,
+    loopback: LoopbackGuard,
+    /// The source we published; kept alive until the compositor cancels it.
+    published: Option<(ZwlrDataControlSourceV1, Content)>,
+    events: broadcast::Sender<Event>,
+    /// Largest selection accepted from a local clipboard owner: the configured
+    /// clipboard maximum.
+    transfer_limit: TransferLimit,
+    reads: Vec<PendingRead>,
+    writes: Vec<PendingWrite>,
+    /// Set when the compositor withdrew the data device.
+    finished: bool,
 }
 
-struct PublishedSource {
-    source: ZwlrDataControlSourceV1,
-    selection: Selection,
+fn clipboard(operation: &'static str, reason: impl std::fmt::Display) -> Error {
+    Error::Clipboard {
+        operation,
+        reason: reason.to_string(),
+    }
+}
+
+fn protocol(component: &'static str, err: impl std::fmt::Display) -> Error {
+    Error::Protocol {
+        component,
+        detail: err.to_string(),
+    }
+}
+
+/// MIME types put on the wire for `content`. Besides its own representations
+/// comes the marker that stops cutefish-services from taking the selection
+/// over: it would republish the same content a moment later, which looks like
+/// a new local copy and would be advertised back to the RDP client.
+fn offered_mimes(content: &Content) -> Vec<String> {
+    content
+        .mimes()
+        .into_iter()
+        .chain([mime::SERVICES_MARKER.to_string()])
+        .collect()
+}
+
+/// The bytes served for one of [`offered_mimes`].
+fn served(content: &Content, mime_type: &str) -> Option<Vec<u8>> {
+    if mime_type == mime::SERVICES_MARKER {
+        return Some(b"1".to_vec());
+    }
+    content.data_for(mime_type)
 }
 
 /// Run the worker until the command channel closes.
 pub fn run(
     session: Session,
     mut commands: mpsc::UnboundedReceiver<Command>,
-    events: mpsc::UnboundedSender<Event>,
+    events: broadcast::Sender<Event>,
+    transfer_limit: TransferLimit,
 ) -> Result<()> {
     let connection = Connection::connect_to_env().map_err(|_| Error::DisplayUnavailable {
         display: session.display.clone(),
         runtime: session.runtime_dir.join(&session.display),
     })?;
-    let (globals, mut queue) =
-        registry_queue_init::<State>(&connection).map_err(|err| Error::Protocol {
-            component: "clipboard registry",
-            detail: err.to_string(),
-        })?;
+    let (globals, mut queue) = registry_queue_init::<State>(&connection)
+        .map_err(|err| protocol("clipboard registry", err))?;
     let qh = queue.handle();
 
     let manager = globals
@@ -96,278 +126,323 @@ pub fn run(
         })?;
 
     let mut state = State {
-        device: None,
-        remote: RemoteSelection::default(),
+        device: manager.get_data_device(&seat, &qh, ()),
+        tracker: SelectionTracker::default(),
+        loopback: LoopbackGuard::default(),
         published: None,
-        events: events.clone(),
-        loopback_pending: false,
-        pending_reads: Vec::new(),
+        events,
+        transfer_limit,
+        reads: Vec::new(),
+        writes: Vec::new(),
+        finished: false,
     };
-    state.device = Some(bind_device(&manager, &seat, &qh)?);
-    // Initial roundtrip delivers the current selection offer.
-    queue.roundtrip(&mut state).map_err(|err| Error::Protocol {
-        component: "clipboard initial roundtrip",
-        detail: err.to_string(),
-    })?;
-    publish_snapshot(&state, &events);
+    // The device reports the current selection before this round trip completes.
+    queue
+        .roundtrip(&mut state)
+        .map_err(|err| protocol("clipboard initial roundtrip", err))?;
 
     loop {
-        // Handle all pending commands first (non-blocking).
         let mut stopping = false;
         while let Ok(command) = commands.try_recv() {
-            if matches!(command, Command::Stop) {
-                stopping = true;
-            }
-            handle_command(command, &mut state, &qh, &manager, &events);
+            stopping |= matches!(command, Command::Stop);
+            state.handle(command, &qh, &manager);
         }
         if stopping {
-            break;
+            return Ok(());
         }
 
-        // Pump Wayland events with a short timeout so commands stay responsive.
         queue
             .dispatch_pending(&mut state)
-            .map_err(|err| Error::Protocol {
-                component: "clipboard dispatch",
-                detail: err.to_string(),
-            })?;
-        queue.flush().map_err(|err| Error::Protocol {
-            component: "clipboard flush",
+            .map_err(|err| protocol("clipboard dispatch", err))?;
+        if state.finished {
+            return Err(clipboard(
+                "keep the clipboard data device",
+                "the compositor withdrew it; the session is ending",
+            ));
+        }
+        queue
+            .flush()
+            .map_err(|err| protocol("clipboard flush", err))?;
+        state.expire();
+        state.poll(&mut queue)?;
+        if commands.is_closed() {
+            return Ok(());
+        }
+    }
+}
+
+impl State {
+    fn handle(
+        &mut self,
+        command: Command,
+        qh: &QueueHandle<Self>,
+        manager: &ZwlrDataControlManagerV1,
+    ) {
+        match command {
+            Command::Stop => {}
+            Command::Current { reply } => {
+                let _ = reply.send(Ok(self.tracker.formats().to_vec()));
+            }
+            Command::Read { mime_type, reply } => match self.start_read(&mime_type) {
+                Ok(pipe) => self.reads.push(PendingRead {
+                    pipe,
+                    mime_type,
+                    reply,
+                }),
+                Err(err) => {
+                    // An expected outcome when the selection changed since it was advertised.
+                    tracing::debug!(error = %err, "cannot start a clipboard read");
+                    let _ = reply.send(Err(err));
+                }
+            },
+            Command::Publish { content, reply } => {
+                let result = self.publish(content, qh, manager);
+                if let Err(err) = &result {
+                    tracing::warn!(error = %err, "cannot publish the RDP clipboard content locally");
+                }
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    /// Ask the clipboard selection for one MIME type and return the pipe that
+    /// carries the answer.
+    fn start_read(&mut self, wanted: &str) -> Result<PipeRead> {
+        let rejected = |reason: String| clipboard("read local clipboard data", reason);
+        let (offer, formats) = self
+            .tracker
+            .clipboard()
+            .ok_or_else(|| rejected("the clipboard has no current selection".into()))?;
+        let mime_type = mime::resolve_local(formats, wanted)
+            .ok_or_else(|| rejected(format!("the current selection does not offer {wanted}")))?;
+        let (read, write) = transfer::pipe().map_err(|err| Error::System {
+            operation: "create a clipboard transfer pipe",
             detail: err.to_string(),
         })?;
+        // Passing the descriptor by reference makes wayland-client duplicate it
+        // for the wire message, so the owner's side holds the only write end
+        // once `write` is dropped here.
+        offer.receive(mime_type.to_string(), write.as_fd());
+        drop(write);
+        Ok(PipeRead::new(
+            read,
+            Instant::now() + TRANSFER_TIMEOUT,
+            self.transfer_limit,
+        ))
+    }
 
-        // Fail and reclaim reads whose owner never finished. Without this a
-        // hung source leaks its pipe fd and reply slot forever.
+    /// Make `content` the local clipboard selection.
+    fn publish(
+        &mut self,
+        content: Content,
+        qh: &QueueHandle<Self>,
+        manager: &ZwlrDataControlManagerV1,
+    ) -> Result<()> {
+        let mimes = offered_mimes(&content);
+        if content.mimes().is_empty() {
+            return Err(clipboard(
+                "publish the RDP clipboard content locally",
+                "the content has no representation to offer",
+            ));
+        }
+        let source = manager.create_data_source(qh, ());
+        // Every MIME type must be offered before `set_selection`.
+        for mime_type in mimes {
+            source.offer(mime_type);
+        }
+        self.device.set_selection(Some(&source));
+        self.loopback.published(Instant::now());
+        // The previous source is destroyed only after it has been replaced:
+        // destroying the current selection first would clear the clipboard.
+        if let Some((previous, _)) = self.published.replace((source, content)) {
+            previous.destroy();
+        }
+        Ok(())
+    }
+
+    /// Fail the transfers whose peer stopped making progress, and report a
+    /// publish the compositor never echoed.
+    fn expire(&mut self) {
         let now = Instant::now();
-        let mut expired = Vec::new();
-        for (i, read) in state.pending_reads.iter().enumerate() {
-            if now >= read.deadline {
-                expired.push(i);
-            }
+        if self.loopback.rejected(now) {
+            self.loopback.withdraw();
+            tracing::warn!(
+                "the compositor did not confirm the clipboard selection this server published; \
+                 the local session may be locked, in which case its clipboard is isolated"
+            );
         }
-        for i in expired.into_iter().rev() {
-            let read = state.pending_reads.remove(i);
-            unsafe { libc::close(read.fd) };
-            tracing::warn!(mime = %read.mime_type, "clipboard read timed out");
-            let _ = read.reply.send(None);
+        let expired: Vec<usize> = self
+            .reads
+            .iter()
+            .enumerate()
+            .filter(|(_, read)| read.pipe.is_expired(now))
+            .map(|(index, _)| index)
+            .collect();
+        for index in expired.into_iter().rev() {
+            let read = self.reads.remove(index);
+            tracing::warn!(
+                mime = %read.mime_type,
+                "clipboard read timed out; the clipboard owner did not finish writing"
+            );
+            let reason = format!(
+                "timed out after {TRANSFER_TIMEOUT:?} waiting for {}",
+                read.mime_type
+            );
+            let _ = read
+                .reply
+                .send(Err(clipboard("read local clipboard data", reason)));
         }
+        let expired: Vec<usize> = self
+            .writes
+            .iter()
+            .enumerate()
+            .filter(|(_, write)| write.pipe.is_expired(now))
+            .map(|(index, _)| index)
+            .collect();
+        for index in expired.into_iter().rev() {
+            let write = self.writes.remove(index);
+            tracing::warn!(
+                bytes = write.pipe.bytes_written(),
+                "serving clipboard data timed out; the reader did not take it"
+            );
+        }
+    }
 
-        // Poll the Wayland connection AND every in-flight clipboard read in
-        // one pass. Reading a pipe synchronously would block the Wayland
-        // event queue that delivers the source's `send` event.
+    /// Wait up to [`POLL_INTERVAL`] for the Wayland connection or any pipe in
+    /// flight, then service whatever became ready.
+    fn poll(&mut self, queue: &mut EventQueue<Self>) -> Result<()> {
         let guard = queue.prepare_read();
-        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(1 + state.pending_reads.len());
-        if let Some(ref g) = guard {
+        let wayland = usize::from(guard.is_some());
+        let mut fds: Vec<libc::pollfd> =
+            Vec::with_capacity(wayland + self.reads.len() + self.writes.len());
+        if let Some(guard) = &guard {
             fds.push(libc::pollfd {
-                fd: g.connection_fd().as_raw_fd(),
+                fd: guard.connection_fd().as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             });
         }
-        for read in &state.pending_reads {
-            fds.push(libc::pollfd {
-                fd: read.fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
-        }
+        fds.extend(self.reads.iter().map(|read| libc::pollfd {
+            fd: read.pipe.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }));
+        let writes = wayland + self.reads.len();
+        fds.extend(self.writes.iter().map(|write| libc::pollfd {
+            fd: write.pipe.as_fd().as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        }));
         if fds.is_empty() {
-            std::thread::sleep(POLL_INTERVAL);
-            if commands.is_closed() {
-                break;
-            }
-            continue;
+            // Events are already waiting in the queue; nothing to poll for.
+            return Ok(());
         }
-        // SAFETY: pollfd array is valid for the call; every fd is owned by us.
+        // SAFETY: every entry refers to a descriptor owned by the connection or by a pipe in flight.
         let ready = unsafe {
             libc::poll(
                 fds.as_mut_ptr(),
                 fds.len() as libc::nfds_t,
-                POLL_INTERVAL.as_millis() as i32,
+                POLL_INTERVAL.as_millis() as libc::c_int,
             )
         };
-        if ready > 0 {
-            // Wayland fd is index 0 when a guard exists.
-            let wayland_idx = usize::from(guard.is_some());
-            if guard.is_some() && fds[0].revents != 0 {
-                if let Some(g) = guard {
-                    if let Err(err) = g.read() {
-                        match err {
-                            wayland_client::backend::WaylandError::Io(ref e)
-                                if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                            other => {
-                                return Err(Error::Protocol {
-                                    component: "clipboard read",
-                                    detail: other.to_string(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            // Drain completed reads (EOF or error) without blocking.
-            let mut done = Vec::new();
-            for (i, read) in state.pending_reads.iter_mut().enumerate() {
-                let pfd = &fds[wayland_idx + i];
-                if pfd.revents == 0 {
-                    continue;
-                }
-                let mut buf = [0u8; 64 * 1024];
-                loop {
-                    // SAFETY: read.fd is an owned non-blocking pipe read end;
-                    // the buffer is valid for n bytes.
-                    let n = unsafe { libc::read(read.fd, buf.as_mut_ptr().cast(), buf.len()) };
-                    if n == 0 {
-                        done.push(i);
-                        break;
-                    }
-                    if n > 0 {
-                        read.data.extend_from_slice(&buf[..n as usize]);
-                        if read.data.len() > MAX_TRANSFER_BYTES {
-                            tracing::warn!("clipboard transfer exceeded the size limit");
-                            read.data.clear();
-                            read.failed = true;
-                            done.push(i);
-                            break;
-                        }
-                        continue;
-                    }
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::WouldBlock {
-                        break;
-                    }
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    tracing::warn!(error = %err, "clipboard pipe read failed");
-                    read.data.clear();
-                    read.failed = true;
-                    done.push(i);
-                    break;
-                }
-            }
-            // Complete reads in reverse order so indices stay valid.
-            for i in done.into_iter().rev() {
-                let read = state.pending_reads.remove(i);
-                // SAFETY: fd is no longer used; close it now.
-                unsafe { libc::close(read.fd) };
-                if read.failed {
-                    let _ = read.reply.send(None);
-                    continue;
-                }
-                let data = if read.mime_type != crate::clipboard::mime::PNG
-                    && crate::clipboard::mime::IMAGE_MIMES.contains(&read.mime_type.as_str())
-                {
-                    // Normalize JPEG/GIF/TIFF/BMP to PNG so the RDP side can
-                    // use one DIB conversion path. GIF takes its first frame.
-                    match crate::clipboard::adapter::any_image_to_png(&read.data) {
-                        Ok(png) => Some(png),
-                        Err(err) => {
-                            tracing::warn!(error = %err, "cannot convert clipboard image to PNG");
-                            None
-                        }
-                    }
-                } else {
-                    Some(read.data)
-                };
-                let _ = read.reply.send(data.map(|data| DataResponse { data }));
-            }
-        }
-        if commands.is_closed() {
-            break;
-        }
-    }
-    Ok(())
-}
-
-fn publish_snapshot(state: &State, events: &mpsc::UnboundedSender<Event>) {
-    if state.remote.formats.is_empty() {
-        let _ = events.send(Event::Cleared);
-    } else {
-        let _ = events.send(Event::LocalCopy(selection_from_formats(
-            state.remote.formats.clone(),
-        )));
-    }
-}
-
-fn handle_command(
-    command: Command,
-    state: &mut State,
-    qh: &QueueHandle<State>,
-    manager: &ZwlrDataControlManagerV1,
-    events: &mpsc::UnboundedSender<Event>,
-) {
-    match command {
-        Command::Stop => {}
-        Command::Current { reply } => {
-            let snapshot = if state.remote.formats.is_empty() {
-                None
-            } else {
-                Some(selection_from_formats(state.remote.formats.clone()))
-            };
-            let _ = reply.send(snapshot);
-        }
-        Command::Read { request, reply } => match start_receive(&state.remote, &request) {
-            Ok((fd, mime_type)) => {
-                state.pending_reads.push(PendingRead {
-                    fd,
-                    data: Vec::new(),
-                    mime_type,
-                    deadline: Instant::now() + READ_DEADLINE,
-                    failed: false,
-                    reply,
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(Error::System {
+                    operation: "poll the clipboard connection and pipes",
+                    detail: err.to_string(),
                 });
             }
-            Err(err) => {
-                tracing::warn!(mime = %request.mime_type, error = %err, "clipboard read failed to start");
-                let _ = reply.send(None);
-            }
-        },
-        Command::Publish { selection, reply } => {
-            match publish(selection, manager, qh, state) {
-                Ok(()) => {
-                    let _ = reply.send(true);
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "cannot publish clipboard selection");
-                    let _ = reply.send(false);
-                }
-            }
-            let _ = events; // events are produced by Dispatch callbacks
+            return Ok(());
         }
+        if wayland == 1 && fds[0].revents != 0 {
+            if let Some(guard) = guard {
+                if let Err(err) = guard.read() {
+                    let would_block = matches!(
+                        err,
+                        WaylandError::Io(ref error) if error.kind() == io::ErrorKind::WouldBlock
+                    );
+                    if !would_block {
+                        return Err(protocol("clipboard read", err));
+                    }
+                }
+            }
+        }
+        self.pump_reads(&fds[wayland..writes]);
+        self.pump_writes(&fds[writes..]);
+        Ok(())
     }
-}
 
-fn publish(
-    selection: Selection,
-    manager: &ZwlrDataControlManagerV1,
-    qh: &QueueHandle<State>,
-    state: &mut State,
-) -> Result<()> {
-    if selection.formats.is_empty() {
-        return Err(Error::Clipboard {
-            operation: "publish local clipboard",
-            reason: "a selection must advertise at least one MIME type".into(),
-        });
-    }
-    let source = manager.create_data_source(qh, ());
-    // Advertise every MIME before set_selection (Cutefish rejects later offers).
-    for mime in &selection.formats {
-        if crate::clipboard::mime::is_internal(mime) {
-            continue;
+    /// `None` marks a transfer that finished, `Some` one that failed, with the reason.
+    fn pump_reads(&mut self, fds: &[libc::pollfd]) {
+        let mut done: Vec<(usize, Option<String>)> = Vec::new();
+        for (index, read) in self.reads.iter_mut().enumerate() {
+            if fds[index].revents == 0 {
+                continue;
+            }
+            match read.pipe.pump() {
+                Ok(ReadOutcome::Pending) => {}
+                Ok(ReadOutcome::Done) => done.push((index, None)),
+                Ok(ReadOutcome::TooLarge) => done.push((
+                    index,
+                    Some(format!(
+                        "{} data exceeds the {}-byte transfer limit",
+                        read.mime_type, self.transfer_limit
+                    )),
+                )),
+                Err(err) => done.push((index, Some(format!("the clipboard pipe failed: {err}")))),
+            }
         }
-        source.offer(mime.clone());
+        for (index, failure) in done.into_iter().rev() {
+            let read = self.reads.remove(index);
+            let mime_type = read.mime_type;
+            let data = read.pipe.into_data();
+            let result = match failure {
+                Some(reason) => Err(clipboard("read local clipboard data", reason)),
+                // The compositor closes the pipe without writing when the
+                // offer is no longer valid; that must not pass for empty data.
+                None if data.is_empty() => Err(clipboard(
+                    "read local clipboard data",
+                    format!("the clipboard owner supplied no {mime_type} data; the selection may have changed"),
+                )),
+                None => Ok(ReadData { mime_type, data }),
+            };
+            if let Err(err) = &result {
+                tracing::warn!(error = %err, "clipboard read failed");
+            }
+            let _ = read.reply.send(result);
+        }
     }
-    let device = state.device.as_ref().ok_or_else(|| Error::Clipboard {
-        operation: "publish local clipboard",
-        reason: "the data device is not bound".into(),
-    })?;
-    device.set_selection(Some(&source));
-    state.loopback_pending = true;
-    // Cutefish's clipboard service takes over the selection right away; we
-    // keep the source until `cancelled` so pending `send` callbacks are served.
-    state.published = Some(PublishedSource { source, selection });
-    Ok(())
+
+    fn pump_writes(&mut self, fds: &[libc::pollfd]) {
+        let mut done: Vec<(usize, Option<io::Error>)> = Vec::new();
+        for (index, write) in self.writes.iter_mut().enumerate() {
+            if fds[index].revents == 0 {
+                continue;
+            }
+            match write.pipe.pump() {
+                Ok(false) => {}
+                Ok(true) => done.push((index, None)),
+                Err(err) => done.push((index, Some(err))),
+            }
+        }
+        for (index, failure) in done.into_iter().rev() {
+            let write = self.writes.remove(index);
+            match failure {
+                None => tracing::debug!(
+                    bytes = write.pipe.bytes_written(),
+                    "served clipboard data to a local paste"
+                ),
+                // A paste target that closed early is gone, not an error to act on.
+                Some(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                    tracing::debug!("the reader of the clipboard data closed its end early")
+                }
+                Some(err) => {
+                    tracing::warn!(error = %err, "cannot serve clipboard data to a local paste")
+                }
+            }
+        }
+    }
 }
 
 // --- Wayland Dispatch implementations -------------------------------------
@@ -417,40 +492,43 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        use zwlr_data_control_device_v1::Event as DeviceEvent;
         match event {
-            zwlr_data_control_device_v1::Event::DataOffer { id } => {
-                state.remote.generation += 1;
-                state.remote.offer = Some(id);
-                state.remote.formats.clear();
-            }
-            zwlr_data_control_device_v1::Event::Selection { id } => {
-                match id {
-                    Some(offer) => {
-                        state.remote.generation += 1;
-                        state.remote.offer = Some(offer);
-                        // `offer` events for this selection arrive before
-                        // `selection`, so formats are complete here.
-                        let is_loopback = state.loopback_pending;
-                        state.loopback_pending = false;
-                        if is_loopback {
-                            tracing::debug!("ignoring our own clipboard selection loopback");
-                            return;
-                        }
-                        let selection = selection_from_formats(state.remote.formats.clone());
-                        tracing::debug!(formats = ?selection.formats, "local clipboard selection changed");
-                        let _ = state.events.send(Event::LocalCopy(selection));
-                    }
-                    None => {
-                        state.remote.offer = None;
-                        state.remote.formats.clear();
-                        let _ = state.events.send(Event::Cleared);
-                    }
+            DeviceEvent::DataOffer { id } => {
+                if let Some(stale) = state.tracker.data_offer(id) {
+                    stale.destroy();
                 }
             }
-            zwlr_data_control_device_v1::Event::Finished => {
-                state.remote.offer = None;
-                state.remote.formats.clear();
+            DeviceEvent::Selection { id } => {
+                let cleared = id.is_none();
+                if let Some(previous) = state.tracker.selection(id) {
+                    previous.destroy();
+                }
+                if cleared {
+                    state.loopback.withdraw();
+                }
+                if state.loopback.is_echo() {
+                    tracing::debug!(
+                        "ignoring the echo of the clipboard selection this server published"
+                    );
+                    return;
+                }
+                if cleared {
+                    tracing::debug!("the local clipboard was cleared");
+                    let _ = state.events.send(Event::Cleared);
+                } else {
+                    let formats = state.tracker.formats().to_vec();
+                    tracing::debug!(formats = ?formats, "local clipboard selection changed");
+                    let _ = state.events.send(Event::LocalCopy(formats));
+                }
             }
+            // The offer belongs to the primary selection; it must not touch the clipboard state.
+            DeviceEvent::PrimarySelection { .. } => {
+                if let Some(offer) = state.tracker.primary_selection() {
+                    offer.destroy();
+                }
+            }
+            DeviceEvent::Finished => state.finished = true,
             _ => {}
         }
     }
@@ -466,14 +544,14 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for State {
 impl Dispatch<ZwlrDataControlOfferV1, ()> for State {
     fn event(
         state: &mut Self,
-        _: &ZwlrDataControlOfferV1,
+        offer: &ZwlrDataControlOfferV1,
         event: zwlr_data_control_offer_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event {
-            state.remote.formats.push(mime_type);
+            state.tracker.offer(offer, mime_type);
         }
     }
 }
@@ -481,7 +559,7 @@ impl Dispatch<ZwlrDataControlOfferV1, ()> for State {
 impl Dispatch<ZwlrDataControlSourceV1, ()> for State {
     fn event(
         state: &mut Self,
-        source: &ZwlrDataControlSourceV1,
+        from: &ZwlrDataControlSourceV1,
         event: zwlr_data_control_source_v1::Event,
         _: &(),
         _: &Connection,
@@ -489,44 +567,70 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for State {
     ) {
         match event {
             zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
-                let data = state.published.as_ref().and_then(|p| {
-                    if p.source != *source {
-                        return None;
-                    }
-                    if !p.selection.formats.contains(&mime_type) {
-                        return None;
-                    }
-                    // Pre-serialized payloads (e.g. downloaded file uri-lists)
-                    // take priority; otherwise derive from the domain kind.
-                    if let Some(bytes) = p.selection.payloads.get(&mime_type) {
-                        return Some(crate::clipboard::DataResponse {
-                            data: bytes.clone(),
-                        });
-                    }
-                    crate::clipboard::adapter::local_data(&p.selection.kind, &mime_type).ok()
-                });
-                // SAFETY: fd is a fresh write end supplied by the compositor;
-                // writing then dropping closes it, which signals completion.
-                use std::io::Write;
-                use std::os::fd::FromRawFd;
-                let mut file = unsafe { std::fs::File::from_raw_fd(fd.as_raw_fd()) };
-                if let Some(response) = data {
-                    let _ = file.write_all(&response.data);
+                // The event owns the descriptor; closing it unwritten tells the reader there is no data.
+                let file = std::fs::File::from(fd);
+                let data = state
+                    .published
+                    .as_ref()
+                    .filter(|(owner, _)| owner == from)
+                    .and_then(|(_, content)| served(content, &mime_type));
+                let Some(data) = data else {
+                    tracing::debug!(%mime_type, "asked for a MIME type the published selection does not offer");
+                    return;
+                };
+                match PipeWrite::new(file, data, Instant::now() + TRANSFER_TIMEOUT) {
+                    Ok(pipe) => state.writes.push(PendingWrite { pipe }),
+                    Err(err) => tracing::warn!(
+                        error = %err,
+                        "cannot make a clipboard transfer pipe non-blocking; the paste gets no data"
+                    ),
                 }
             }
             zwlr_data_control_source_v1::Event::Cancelled => {
-                // Cutefish's clipboard service takes over immediately after a
-                // selection is set; cancellation is expected, not an error.
-                if state
-                    .published
-                    .as_ref()
-                    .map(|p| p.source == *source)
-                    .unwrap_or(false)
-                {
-                    state.published = None;
+                if let Some((owner, _)) = state.published.take_if(|(owner, _)| owner == from) {
+                    owner.destroy();
+                    let _ = state.events.send(Event::Replaced);
                 }
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn every_offered_mime_is_served() {
+        for content in [
+            Content::RichText {
+                text: Some("hi".into()),
+                html: Some("<b>hi</b>".into()),
+            },
+            Content::Image { png: vec![1, 2] },
+            Content::Files {
+                roots: vec![PathBuf::from("/tmp/x")],
+            },
+        ] {
+            let mimes = offered_mimes(&content);
+            assert!(mimes.contains(&mime::SERVICES_MARKER.to_string()));
+            for mime_type in &mimes {
+                assert!(
+                    served(&content, mime_type).is_some(),
+                    "{mime_type} is offered but never served"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_services_marker_is_served_as_its_own_signal() {
+        let content = Content::Image { png: Vec::new() };
+        assert_eq!(served(&content, mime::SERVICES_MARKER), Some(b"1".to_vec()));
+        // The marker never leaks into the content's own MIME list.
+        assert!(!content.mimes().contains(&mime::SERVICES_MARKER.to_string()));
+        assert_eq!(served(&content, mime::TEXT_UTF8), None);
     }
 }
