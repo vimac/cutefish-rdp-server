@@ -375,8 +375,10 @@ async fn fetch_file(
             if !downloads.is_current(epoch) {
                 return Ok(Fetched::Superseded);
             }
-            // `size` is at most the configured limit, so the remainder fits in a u32.
-            let want = CHUNK_SIZE.min((size - offset) as u32);
+            // The remainder is at least one byte and, truncated here, never
+            // above CHUNK_SIZE: sizes beyond a chunk are fetched in chunks.
+            let want = u32::try_from((size - offset).min(u64::from(CHUNK_SIZE)))
+                .expect("the chunk is bounded by CHUNK_SIZE");
             let chunk = downloads
                 .request(
                     events,
