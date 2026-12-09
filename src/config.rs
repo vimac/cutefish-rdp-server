@@ -29,12 +29,11 @@ pub struct Config {
 /// Largest clipboard payload accepted by default.
 pub const DEFAULT_CLIPBOARD_MAX_BYTES: u64 = 20 * 1024 * 1024;
 
-/// Largest value accepted for the setting. The protocol itself carries 64-bit
-/// sizes and offsets; only one range request counts bytes in u32, and this
-/// server splits transfers into 4 MiB chunks anyway. The bound only catches a
-/// mistyped value: downloads land in tmpfs and formats the RDP side cannot
-/// split travel as one message, so what fits RAM and one chunk is what works.
-pub const MAX_CLIPBOARD_MAX_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+/// Largest value accepted for the setting. The protocol carries 64-bit sizes
+/// and offsets, but a pragmatic ceiling keeps the tmpfs downloads and the
+/// unchunkable format data messages within reason; the range requests
+/// themselves are 4 MiB chunks regardless.
+pub const MAX_CLIPBOARD_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Below this, the clipboard could not carry even a small screenshot.
 pub const MIN_CLIPBOARD_MAX_BYTES: u64 = 1024 * 1024;
