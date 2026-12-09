@@ -4,10 +4,6 @@
 //! No Wayland proxies and no IronRDP session types live here. Both sides talk
 //! in these owned domain values over the bridge, so each side owns its own
 //! event loop and neither blocks the other.
-//!
-//! The full domain vocabulary (HTML, image helpers, MIME predicates) is
-//! defined up front; some items only become reachable in later phases.
-#![allow(dead_code)]
 
 pub mod adapter;
 pub mod bridge;
@@ -16,7 +12,7 @@ pub mod mime;
 
 use std::path::PathBuf;
 
-/// One item from a file-selection clipboard (`text/uri-list`).
+/// One local file offered to the RDP client after a local file copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
     /// Basename, never a path (RDP FILEDESCRIPTORW.cFileName).
@@ -24,82 +20,78 @@ pub struct FileEntry {
     /// Directory portion relative to the copy root, wire form (`\` separator).
     /// `None` means a root-level item. Never contains an absolute path.
     pub relative_path: Option<String>,
-    /// Absolute local path when the source is local; `None` for files offered
-    /// by an RDP client that have not been downloaded yet.
-    pub path: Option<PathBuf>,
+    /// Absolute local path.
+    pub path: PathBuf,
     pub size: u64,
     /// Unix mtime in FILETIME-compatible units when known.
     pub last_write_time: u64,
     pub is_directory: bool,
 }
 
-use std::collections::HashMap;
-
-/// A selection snapshot. A single copy can carry several representations;
-/// `formats` lists every MIME type the source advertised, in source order.
-/// `payloads` holds pre-serialized bytes for MIMEs whose data cannot be
-/// derived from `kind` (e.g. downloaded files served as text/uri-list).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Selection {
-    pub formats: Vec<String>,
-    pub kind: SelectionKind,
-    pub payloads: HashMap<String, Vec<u8>>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum SelectionKind {
-    #[default]
-    Empty,
-    Text(String),
-    /// PNG bytes (the native interchange format on the local side).
-    Image {
-        png: Vec<u8>,
-    },
-    Html {
-        html: String,
-    },
-    Files(Vec<FileEntry>),
-}
-
-impl Selection {
-    /// Build a text selection with the canonical MIME set.
-    pub fn text(value: impl Into<String>) -> Self {
-        Self {
-            formats: mime::text_mimes(),
-            kind: SelectionKind::Text(value.into()),
-            payloads: HashMap::new(),
-        }
-    }
-
-    /// Build a PNG image selection.
-    pub fn image(png: Vec<u8>) -> Self {
-        Self {
-            formats: vec![mime::PNG.to_string()],
-            kind: SelectionKind::Image { png },
-            payloads: HashMap::new(),
-        }
-    }
-
-    pub fn has(&self, mime_type: &str) -> bool {
-        self.formats.iter().any(|m| m == mime_type)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        matches!(self.kind, SelectionKind::Empty) || self.formats.is_empty()
-    }
-}
-
-/// A request from the RDP side for one representation of the current local
-/// selection. `mime_type` is a *local* MIME name chosen by the adapter.
+/// Content copied on the RDP client, on its way to the local clipboard.
+///
+/// A copy can carry several representations: plain text and HTML travel
+/// together so that both terminals and word processors can paste it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DataRequest {
+pub enum Content {
+    /// Plain text and/or an HTML fragment; at least one is present.
+    RichText {
+        text: Option<String>,
+        html: Option<String>,
+    },
+    /// PNG bytes (the interchange format on the local side).
+    Image { png: Vec<u8> },
+    /// Roots of a file selection, in the order the client listed them.
+    Files { roots: Vec<PathBuf> },
+}
+
+impl Content {
+    /// Every MIME type this content can serve, best representation first.
+    pub fn mimes(&self) -> Vec<String> {
+        match self {
+            Self::RichText { text, html } => {
+                let mut mimes = if text.is_some() {
+                    mime::text_mimes()
+                } else {
+                    Vec::new()
+                };
+                if html.is_some() {
+                    mimes.push(mime::HTML.to_string());
+                }
+                mimes
+            }
+            Self::Image { .. } => vec![mime::PNG.to_string()],
+            Self::Files { .. } => mime::file_mimes(),
+        }
+    }
+
+    /// The bytes served for one of [`Self::mimes`]; `None` for any other MIME type.
+    ///
+    /// Every text alias gets the same UTF-8 bytes, like the compositor's own
+    /// stored selections: apps pick the alias they understand, not the charset.
+    pub fn data_for(&self, mime_type: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::RichText { text, html } => {
+                if mime::is_text(mime_type) {
+                    return text.as_ref().map(|text| text.as_bytes().to_vec());
+                }
+                if mime::is_html(mime_type) {
+                    return html.as_ref().map(|html| html.as_bytes().to_vec());
+                }
+                None
+            }
+            Self::Image { png } if mime_type == mime::PNG => Some(png.clone()),
+            Self::Files { roots } => files::file_selection(mime_type, roots),
+            _ => None,
+        }
+    }
+}
+
+/// Bytes read from the local clipboard, tagged with the MIME type they were
+/// actually read as, which may be an alias of the one the RDP side asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadData {
     pub mime_type: String,
-}
-
-/// Response to [`DataRequest`]; `None` means the selection changed before the
-/// data could be read and the caller must re-request with a fresh selection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DataResponse {
     pub data: Vec<u8>,
 }
 
@@ -107,17 +99,50 @@ pub struct DataResponse {
 mod tests {
     use super::*;
 
-    #[test]
-    fn text_selection_advertises_canonical_mimes() {
-        let selection = Selection::text("hello");
-        assert!(selection.has(mime::TEXT_UTF8));
-        assert!(selection.has(mime::UTF8_STRING));
-        assert_eq!(selection.kind, SelectionKind::Text("hello".into()));
+    fn rich(text: Option<&str>, html: Option<&str>) -> Content {
+        Content::RichText {
+            text: text.map(str::to_string),
+            html: html.map(str::to_string),
+        }
     }
 
     #[test]
-    fn empty_selection_is_detected() {
-        assert!(Selection::default().is_empty());
-        assert!(!Selection::text("x").is_empty());
+    fn rich_text_serves_every_text_alias_and_html() {
+        let content = rich(Some("hi"), Some("<b>hi</b>"));
+        assert_eq!(content.mimes().len(), mime::TEXT_MIMES.len() + 1);
+        for alias in mime::TEXT_MIMES {
+            assert_eq!(content.data_for(alias), Some(b"hi".to_vec()));
+        }
+        assert_eq!(content.data_for(mime::HTML), Some(b"<b>hi</b>".to_vec()));
+        assert_eq!(content.data_for(mime::PNG), None);
+    }
+
+    #[test]
+    fn html_only_content_offers_no_text_alias() {
+        let content = rich(None, Some("<b>x</b>"));
+        assert_eq!(content.mimes(), vec![mime::HTML.to_string()]);
+        assert_eq!(content.data_for(mime::TEXT_UTF8), None);
+    }
+
+    #[test]
+    fn content_without_representation_advertises_nothing() {
+        assert!(rich(None, None).mimes().is_empty());
+    }
+
+    #[test]
+    fn files_are_served_as_uri_list_and_gnome_copied_files() {
+        let content = Content::Files {
+            roots: vec![PathBuf::from("/tmp/a b.txt")],
+        };
+        assert_eq!(content.mimes().len(), 2);
+        assert_eq!(
+            content.data_for(mime::URI_LIST).unwrap(),
+            b"file:///tmp/a%20b.txt\r\n".to_vec()
+        );
+        assert_eq!(
+            content.data_for(mime::GNOME_COPIED).unwrap(),
+            b"copy\nfile:///tmp/a%20b.txt\n".to_vec()
+        );
+        assert_eq!(content.data_for(mime::TEXT_UTF8), None);
     }
 }

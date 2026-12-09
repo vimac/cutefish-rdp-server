@@ -48,7 +48,7 @@ pub enum Error {
     Control { reason: String },
 
     #[error("invalid configuration: {reason}")]
-    InvalidConfig { reason: &'static str },
+    InvalidConfig { reason: String },
 
     #[error("RDP configuration error: {reason}")]
     RdpConfig { reason: &'static str },

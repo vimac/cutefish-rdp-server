@@ -146,7 +146,7 @@ async fn run() -> Result<()> {
         .find(|arg| *arg != "--probe" && *arg != "--probe-input")
     {
         return Err(Error::InvalidConfig {
-            reason: "unknown argument; supported: --probe and --probe-input",
+            reason: "unknown argument; supported: --probe and --probe-input".into(),
         });
     }
 
@@ -249,7 +249,20 @@ async fn run() -> Result<()> {
     // Send and the capture worker must keep its tight frame loop. Fails
     // explicitly if the compositor does not allow us to manage the clipboard.
     let (_clipboard_worker, clipboard_client) =
-        wayland::clipboard::ClipboardWorker::start(&session)?;
+        wayland::clipboard::ClipboardWorker::start(&session, config.clipboard_max_bytes)?;
+
+    // Files the RDP client copies are downloaded under the runtime dir. Drop
+    // what an earlier run left behind before anything new lands there.
+    let downloads = Arc::new(rdp::DownloadStore::new(&session.runtime_dir)?);
+    tokio::task::spawn_blocking({
+        let downloads = Arc::clone(&downloads);
+        move || downloads.sweep()
+    })
+    .await
+    .map_err(|err| Error::System {
+        operation: "remove clipboard downloads left by an earlier run",
+        detail: err.to_string(),
+    })?;
 
     let (input_tx, input_rx) = unbounded_channel::<InputEvent>();
     let (control_tx, control_rx) = unbounded_channel::<WorkerCommand>();
@@ -322,6 +335,7 @@ async fn run() -> Result<()> {
             input_tx.clone(),
             Arc::clone(&frames),
             clipboard_client.clone(),
+            Arc::clone(&downloads),
         )?;
         let handle = server.handle().clone();
         tray.update(|tray: &mut tray::RdpTray| tray.running = true)
