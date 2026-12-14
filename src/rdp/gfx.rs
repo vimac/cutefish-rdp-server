@@ -28,8 +28,11 @@ use crate::wayland::capture::Frame;
 /// Target frame rate used to tune the encoder's rate control. Matches the
 /// capture-side `CUTEFISH_RDP_MAX_FPS` in the common deployment.
 const ENCODER_FPS: f32 = 30.0;
-/// Screen content needs far more than OpenH264's camera default (120 kbps).
-const ENCODER_BITRATE_BPS: u32 = 8_000_000;
+/// Screen content needs more than the camera default, but too high a bitrate
+/// overflows the client's decode/Network queue and causes multi-second TCP
+/// write stalls (observed at 8 Mbps). 2 Mbps is a balance for mostly-static
+/// desktop content on a LAN.
+const ENCODER_BITRATE_BPS: u32 = 2_000_000;
 
 /// H.264 encoder tuned for screen sharing. IronRDP's `OpenH264Encoder` wrapper
 /// hard-codes camera defaults (120 kbps, single thread, skip frames, Medium
@@ -106,11 +109,10 @@ impl GfxServerFactory for GfxFactory {
         // 1360x768 and collapses throughput to 1-2 fps; dirty rectangles
         // only ship changed regions and do not need ZGFX.
         let mut server = GraphicsPipelineServer::new(Box::new(GfxHandler));
-        // GNOME Remote Desktop's frame controller limits frames in flight to
-        // RTT x fps + 2. On a LAN (~10 ms RTT) at 30 fps that is ~5, but we
-        // leave headroom for slower clients; too small a window throttles the
-        // pipeline even when encoding is fast.
-        server.set_max_frames_in_flight(8);
+        // Keep the in-flight window modest: with a slow client a large window
+        // lets frames pile up in the TCP writer until a multi-second stall
+        // flushes them all. 3 matches a ~10 fps effective client rate.
+        server.set_max_frames_in_flight(3);
         let server = Arc::new(Mutex::new(server));
         Some((GfxDvcBridge::new(Arc::clone(&server)), server))
     }
@@ -239,52 +241,70 @@ pub fn spawn_egfx_pump(
 
             let timestamp = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
 
-            // Encode OUTSIDE the EGFX mutex: H.264 encoding is the slowest
-            // stage, and holding the lock blocks the client's frame-ack
-            // processing (which needs the same lock), throttling throughput.
+            // Run CPU-heavy encoding on a blocking thread so the tokio worker
+            // stays free to drain the TCP writer and process client acks.
+            // Encoding also happens outside the EGFX mutex so frame-ack
+            // processing (which needs that lock) is never blocked by it.
             enum Encoded {
                 Avc(Vec<u8>),
                 Clear(Vec<u8>),
             }
-            let encoded = if avc420 {
-                if encoder.is_none() {
-                    match ScreenEncoder::new() {
-                        Ok(enc) => encoder = Some(enc),
-                        Err(err) => {
-                            tracing::error!(error = %err, "cannot create in-process H.264 encoder");
-                            break;
-                        }
-                    }
-                }
-                // SHM Xrgb8888 stores B,G,R,X; OpenH264 needs RGBA, so swap
-                // R/B per pixel and make X opaque alpha.
-                let rgba = rgba_from_bgrx(&frame);
-                let encode_started = Instant::now();
-                let bitstream = match encoder.as_mut().expect("encoder initialized").encode(
-                    &rgba,
-                    u32::from(frame.width),
-                    u32::from(frame.height),
-                ) {
-                    Ok(data) => data,
+            if avc420 && encoder.is_none() {
+                match ScreenEncoder::new() {
+                    Ok(enc) => encoder = Some(enc),
                     Err(err) => {
-                        tracing::error!(error = %err, "in-process H.264 encode failed");
+                        tracing::error!(error = %err, "cannot create in-process H.264 encoder");
                         break;
                     }
+                }
+            }
+            let frame_for_encode = frame.clone();
+            let encoded_result = tokio::task::spawn_blocking(move || {
+                let mut enc_opt = encoder;
+                let mut cc_opt = Some(clearcodec);
+                let result = if avc420 {
+                    let enc = enc_opt.as_mut().expect("encoder initialized");
+                    let rgba = rgba_from_bgrx(&frame_for_encode);
+                    let encode_started = Instant::now();
+                    let r = enc.encode(
+                        &rgba,
+                        u32::from(frame_for_encode.width),
+                        u32::from(frame_for_encode.height),
+                    );
+                    (r.map(Encoded::Avc), encode_started.elapsed().as_millis())
+                } else {
+                    let cc = cc_opt.as_mut().expect("clearcodec available");
+                    let bitmap = cc.encode(
+                        &frame_for_encode.bgra,
+                        frame_for_encode.width,
+                        frame_for_encode.height,
+                    );
+                    (Ok(Encoded::Clear(bitmap)), 0)
                 };
-                let encode_ms = encode_started.elapsed().as_millis();
-                if encode_ms > 20 {
-                    tracing::warn!(encode_ms, "H.264 encode is slow");
+                (enc_opt, cc_opt.unwrap(), result.0, result.1)
+            })
+            .await;
+
+            let (enc_back, cc_back, encoded, encode_ms) = match encoded_result {
+                Ok((enc, cc, Ok(encoded), encode_ms)) => (enc, cc, encoded, encode_ms),
+                Ok((_, _, Err(err), _)) => {
+                    tracing::error!(error = %err, "in-process H.264 encode failed");
+                    break;
                 }
-                if bitstream.is_empty() {
-                    tracing::debug!("encoder emitted no frame for this input");
-                    continue;
+                Err(err) => {
+                    tracing::error!(error = %err, "encoding task failed");
+                    break;
                 }
-                Encoded::Avc(bitstream)
-            } else {
-                // Windows App may negotiate only base EGFX (no AVC).
-                let bitmap = clearcodec.encode(&frame.bgra, frame.width, frame.height);
-                Encoded::Clear(bitmap)
             };
+            encoder = enc_back;
+            clearcodec = cc_back;
+            if encode_ms > 20 {
+                tracing::debug!(encode_ms, "H.264 encode timing");
+            }
+            if matches!(&encoded, Encoded::Avc(b) if b.is_empty()) {
+                tracing::debug!("encoder emitted no frame for this input");
+                continue;
+            }
 
             // Only the short send+drain path holds the lock.
             let messages = {
