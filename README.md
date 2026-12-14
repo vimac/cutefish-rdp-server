@@ -120,10 +120,11 @@ and the same UID. Two ways in:
 
 For unattended startup without the authorization dialog, the compositor's
 remembered-apps mechanism keys on the requesting process's parent executable
-and its file signature. Build [[`src/bin/launcher.rs`](src/bin/launcher.rs) as a
-stable parent process and pre-register it in
+and its file signature. The Rust launcher at
+[`src/bin/launcher.rs`](src/bin/launcher.rs) (built by `cargo build --release`)
+is that stable parent process; pre-register it in
 `~/.config/cutefish/compositor.conf` —
-[`tools/refresh_allowed_apps.py`](tools/refresh_allowed_apps.py) writes the
+[`scripts/refresh_allowed_apps.py`](scripts/refresh_allowed_apps.py) writes the
 entry with the correct escaping and signature (a compositor restart is
 required afterwards). Without authorization the compositor rejects capture
 and input requests, and the server reports that instead of retrying.

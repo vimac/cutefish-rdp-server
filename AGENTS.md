@@ -37,7 +37,7 @@
    - RDP 监听默认只绑定 `127.0.0.1`，显式配置后才监听 LAN。
    - 永远要求密码或系统用户认证；禁止无认证监听。
    - 输入注入只通过 `cutefish_computer_control_v1`，由合成器授权；绝不直接写 `/dev/uinput`。
-   - 免弹窗必须走合成器自己的 RememberedApps 机制：用 `src/bin/launcher.rs`（Rust launcher） 作为稳定父进程，
+   - 免弹窗必须走合成器自己的 RememberedApps 机制：用 `src/bin/launcher.rs`（Cargo 构建的 Rust launcher）作为稳定父进程，
      并把它的路径/文件签名预写进 `compositor.conf`。这是用户显式配置的可信会话，
      不是绕过授权；任何未登记进程仍会弹窗或被拒绝。
    - TLS 私钥权限 0600；日志绝不打印密码、hash 或密钥内容。

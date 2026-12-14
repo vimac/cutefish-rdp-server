@@ -20,20 +20,18 @@ CERT=${CERT:-$HOME/.local/share/cutefish-rdp/cert.pem}
 USER_NAME=${CUTEFISH_RDP_USER:?set CUTEFISH_RDP_USER}
 PASSWORD=${CUTEFISH_RDP_PASSWORD:?set CUTEFISH_RDP_PASSWORD}
 
-# 1. Build the launcher if a compiler is available, else use the committed build hint.
-if command -v cc >/dev/null 2>&1; then
-    cc -O2 -o "$SRC_DIR/cutefish-rdp-launcher" "$SRC_DIR/src/bin/launcher.rs"
-fi
-[ -f "$SRC_DIR/target/release/cutefish-rdp-server" ] || {
-    echo "build the server first: scripts/build.sh build --release" >&2
-    exit 1
-}
+# 1. Both binaries are built together by Cargo (pure Rust, one toolchain).
+for bin in "$SRC_DIR/target/release/cutefish-rdp-server" \
+           "$SRC_DIR/target/release/cutefish-rdp-launcher"; do
+    [ -f "$bin" ] || {
+        echo "build first: scripts/build.sh build --release" >&2
+        exit 1
+    }
+done
 
 # 2. Install binaries. NOTE: this changes the launcher's inode/ctime.
 sudo install -m 0755 "$SRC_DIR/target/release/cutefish-rdp-server" "$SERVER"
-if [ -f "$SRC_DIR/cutefish-rdp-launcher" ]; then
-    sudo install -m 0755 "$SRC_DIR/cutefish-rdp-launcher" "$LAUNCHER"
-fi
+sudo install -m 0755 "$SRC_DIR/target/release/cutefish-rdp-launcher" "$LAUNCHER"
 
 # 3. Refresh the remembered computer-control grant for the new launcher inode.
 sudo -u "$(id -un)" python3 "$SRC_DIR/scripts/refresh_allowed_apps.py" "$LAUNCHER" || {

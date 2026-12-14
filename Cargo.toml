@@ -6,6 +6,17 @@ rust-version = "1.94"
 license = "BSD-3-Clause"
 description = "Native Wayland RDP server for the Cutefish desktop"
 
+[[bin]]
+name = "cutefish-rdp-server"
+path = "src/main.rs"
+
+# Tiny launcher: fork+exec the real server and wait. The compositor grants
+# computer control to the parent executable, so this stable binary must remain
+# the process the session starts. Written in Rust to share the one toolchain.
+[[bin]]
+name = "cutefish-rdp-launcher"
+path = "src/bin/launcher.rs"
+
 [dependencies]
 # crates.io `ironrdp` 0.17 only pulls in ironrdp-server 0.13 (2026-07),
 # which lacks the upstream fix for 32bpp pointer AND-mask issues (PR #2108).
