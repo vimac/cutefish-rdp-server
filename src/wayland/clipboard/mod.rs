@@ -84,7 +84,7 @@ mod tests {
     /// The whole worker against a real compositor: publish remote content,
     /// have wl-paste take it, watch a wl-copy come back as a local copy, and
     /// see our own echo suppressed. Needs sway or a compositing WM plus
-    /// wl-clipboard, as run by local smoke test:
+    /// wl-clipboard on WAYLAND_DISPLAY:
     /// `cargo test -- --ignored clipboard_worker_round_trips_through_the_compositor`
     #[tokio::test(flavor = "current_thread")]
     #[ignore = "needs a running compositor and wl-clipboard on WAYLAND_DISPLAY"]
