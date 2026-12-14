@@ -17,6 +17,10 @@ use crate::wayland::capture::Frame;
 pub struct FrameSlot {
     frame: Mutex<Option<Frame>>,
     notify: Notify,
+    /// Woken when the captured size changes, so the RDP display can announce
+    /// a resize without tearing down the connection.
+    size_notify: Notify,
+    size: Mutex<(u16, u16)>,
     dropped: AtomicU64,
 }
 
@@ -31,12 +35,15 @@ impl FrameSlot {
         Self {
             frame: Mutex::new(None),
             notify: Notify::new(),
+            size_notify: Notify::new(),
+            size: Mutex::new((0, 0)),
             dropped: AtomicU64::new(0),
         }
     }
 
     /// Replace any pending frame with this one and wake the consumer.
     pub fn publish(&self, frame: Frame) {
+        let size = (frame.width, frame.height);
         let replaced = self
             .frame
             .lock()
@@ -46,7 +53,38 @@ impl FrameSlot {
             self.dropped
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        let changed = {
+            let mut current = self.size.lock().expect("frame slot lock poisoned");
+            if *current != size {
+                *current = size;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.size_notify.notify_waiters();
+        }
         self.notify.notify_one();
+    }
+
+    /// Current captured size, or `None` before the first frame.
+    pub fn size(&self) -> Option<(u16, u16)> {
+        let size = *self.size.lock().expect("frame slot lock poisoned");
+        (size.0 > 0 && size.1 > 0).then_some(size)
+    }
+
+    /// Wait until the captured size differs from `known`.
+    pub async fn wait_size_change(&self, known: (u16, u16)) -> (u16, u16) {
+        loop {
+            let notified = self.size_notify.notified();
+            if let Some(size) = self.size() {
+                if size != known {
+                    return size;
+                }
+            }
+            notified.await;
+        }
     }
 
     /// Number of frames that were overwritten before being consumed.
@@ -68,7 +106,8 @@ impl FrameSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     fn frame(marker: u8) -> Frame {
         Frame {
@@ -78,6 +117,34 @@ mod tests {
             bgra: vec![marker; 16],
             captured_at: Instant::now(),
         }
+    }
+
+    #[test]
+    fn size_tracks_latest_frame() {
+        let slot = FrameSlot::new();
+        assert_eq!(slot.size(), None);
+        slot.publish(frame(1));
+        assert_eq!(slot.size(), Some((2, 2)));
+    }
+
+    #[tokio::test]
+    async fn wait_size_change_wakes_on_new_size() {
+        let slot = Arc::new(FrameSlot::new());
+        slot.publish(frame(1)); // (2, 2)
+        let waiter = tokio::spawn({
+            let slot = Arc::clone(&slot);
+            async move { slot.wait_size_change((2, 2)).await }
+        });
+        tokio::task::yield_now().await;
+        let mut bigger = frame(2);
+        bigger.width = 4;
+        bigger.height = 3;
+        slot.publish(bigger);
+        let size = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter must wake")
+            .expect("task must join");
+        assert_eq!(size, (4, 3));
     }
 
     #[tokio::test]

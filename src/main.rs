@@ -369,9 +369,21 @@ async fn run() -> Result<()> {
                         }
                     }
                     tray::TrayCommand::SelectOutput(name) => {
-                        pending_output = Some(name);
-                        if let Err(err) = handle.quit("switching the captured monitor from tray") {
-                            tracing::warn!(error = %err, "cannot stop the RDP listener for the monitor switch");
+                        // Rebuild the capture in place. Clients stay connected:
+                        // when the new frames have a different size, the
+                        // display handler announces a Resize (activation
+                        // sequence) and the EGFX pump rebuilds its surface.
+                        match wait_capture_rebuild(&control_tx, &mut size_rx, &name).await {
+                            Ok((width, height)) => {
+                                size = rdp::desktop_size(width, height);
+                                tray.update(|tray: &mut tray::RdpTray| {
+                                    tray.active_monitor = name
+                                })
+                                .await;
+                            }
+                            Err(err) => {
+                                tracing::error!(error = %err, "cannot switch the captured monitor");
+                            }
                         }
                     }
                     tray::TrayCommand::StartService => {}
