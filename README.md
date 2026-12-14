@@ -8,6 +8,12 @@ It works with standard RDP clients:
 - macOS — Windows App
 - Linux — FreeRDP
 
+The server shares the **current physical desktop** — the same screen,
+keyboard/mouse, and clipboard as the local session. It does not start a
+separate virtual desktop or replace the compositor. See
+[`AGENTS.md`](AGENTS.md) for the architecture and the rules that govern this
+project.
+
 ## Building
 
 Docker is the recommended way to build:
@@ -22,59 +28,89 @@ Docker is the recommended way to build:
 
 The image comes from [`docker/Dockerfile`](docker/Dockerfile). If your
 network needs a proxy, set `CUTEFISH_PROXY` before running the script.
-The binary lands at `target/release/cutefish-rdp-server`.
+Both binaries land in `target/release/`: `cutefish-rdp-server` and the tiny
+`cutefish-rdp-launcher` used for unattended startup.
 
-## Running
+## Quick start
 
-Start it inside the graphical session it captures:
+Start it **inside the graphical session it captures**. This is the shortest
+path to see it work — one user with the password passed as an argument:
 
 ```bash
 WAYLAND_DISPLAY=cutefish-0 \
-CUTEFISH_RDP_USER=<username> \
-CUTEFISH_RDP_PASSWORD=<password> \
-cutefish-rdp-server
+cutefish-rdp-server --listen 127.0.0.1:3389 \
+    --user <username> --password <password>
 ```
 
 `XDG_RUNTIME_DIR` is only needed when your launcher does not set it; the
-server falls back to `/run/user/<uid>`.
+server falls back to `/run/user/<uid>`. This form is fine for a local trial,
+but the password is visible in the process list and in your shell history —
+use the credentials file below for anything lasting. If you want to reach the
+server from another machine, add `--allow-lan` and bind a non-loopback address.
 
-### Credentials
+## Recommended setup (credentials file)
 
-Two accepted sources; the file wins when both are set.
+For real use, store users in an **encrypted credentials file** instead of
+passing a password as an argument:
 
-- Environment variables `CUTEFISH_RDP_USER` / `CUTEFISH_RDP_PASSWORD` —
-  one user, plain on the command line or unit file.
-- An encrypted credentials file — several users, no secrets in the
-  environment:
+```bash
+cutefish-rdp-server credentials /var/lib/cutefish-rdp/credentials add <username>
+cutefish-rdp-server credentials /var/lib/cutefish-rdp/credentials list
+cutefish-rdp-server credentials /var/lib/cutefish-rdp/credentials remove <username>
+```
 
-  ```bash
-  cutefish-rdp-server credentials /var/lib/cutefish-rdp/credentials add <username>
-  cutefish-rdp-server credentials /var/lib/cutefish-rdp/credentials list
-  cutefish-rdp-server credentials /var/lib/cutefish-rdp/credentials remove <username>
-  ```
+`add` prompts for the password without echoing (a piped line also works).
+The file is written AES-256-GCM-encrypted; a 32-byte key file
+(`credentials.key`) is generated next to it with mode `0600` on first use.
+Keep both files private: the encryption protects a leaked or synced-away
+file, not a process running as the same user, because the key lives on the
+same machine. Remove or add users any time — edits apply without restarting
+the server.
 
-  `add` prompts for the password without echoing. The file is written
-  AES-256-GCM-encrypted; a 32-byte key file is generated next to it
-  (`credentials.key`, mode `0600`) on first use. Keep both files private:
-  the encryption protects a leaked or synced-away file, not a process
-  running as the same user, because the key lives on the same machine.
-  Edits apply without restarting the server.
+NLA (CredSSP) verifies the password the client sends, so the server needs
+passwords in plain text in memory. The first user in the file is offered to
+CredSSP; every user also works over a non-NLA logon.
 
-  NLA (CredSSP) verifies the password the client sends, so the server
-  needs the passwords in plain text in memory. The first user in the file
-  is offered to CredSSP; every user works over a non-NLA logon too.
+Then start the server with just the file:
+
+```bash
+WAYLAND_DISPLAY=cutefish-0 \
+cutefish-rdp-server --listen 0.0.0.0:3389 --allow-lan \
+    --credentials /var/lib/cutefish-rdp/credentials \
+    --cert /var/lib/cutefish-rdp/cert.pem
+```
+
+The encrypted file takes priority if `--user`/`--password` are also given.
+On the target machine the full deploy sequence (build, install, refresh the
+compositor grant, restart it, start with arguments) is automated by
+[`scripts/deploy.sh`](scripts/deploy.sh).
+
+## Options
+
+Every service setting is a command-line argument. The only environment
+inputs are the compositor session variables (`WAYLAND_DISPLAY`,
+`XDG_RUNTIME_DIR`) and the optional `CUTEFISH_RDP_LOG` tracing filter.
+
+| Option | Meaning, default |
+|---|---|
+| `--user` / `--password` | One RDP user; for quick starts only. |
+| `--credentials <PATH>` | Encrypted multi-user credentials file; takes priority over `--user`/`--password`. |
+| `--listen <ADDR>` | Listen address, default `127.0.0.1:3389`. |
+| `--allow-lan` | Off by default; required to listen on a non-loopback address. |
+| `--cert <PATH>` | Certificate file path, default `/tmp/cutefish-rdp-server/cert.pem`; `key.pem` is read from the same directory. A missing pair is generated self-signed. |
+| `--max-fps <N>` | Capture frame rate cap, 1–60, default 10. |
+| `--output <NAME>` | Monitor to capture: a `wl_output` name such as `HDMI-A-1`, or a 1-based index; default the first monitor. |
+| `--clipboard-max <BYTES>` | Clipboard payload ceiling in bytes, default 20 MiB; accepts 1 MiB–4 GiB. |
+| `--probe` / `--probe-input` | Verify the environment without a client (see below). |
+
+Run `cutefish-rdp-server --help` for the full list.
 
 ### TLS certificate
 
-On first start the server generates a self-signed certificate and writes
-it next to its key:
-
-- `CUTEFISH_RDP_CERT` — path of the certificate file,
-  default `/tmp/cutefish-rdp-server/cert.pem`; `key.pem` is written to
-  the same directory with mode `0600`.
-
-To bring your own certificate, place `cert.pem` and `key.pem` there
-yourself, or generate a pair with OpenSSL:
+On first start, if the certificate and key are missing, the server generates
+a self-signed pair at `--cert` and `key.pem` next to it (mode `0600`). To
+bring your own, place both files there yourself or generate a pair with
+OpenSSL:
 
 ```bash
 openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
@@ -83,19 +119,8 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
     -subj "/CN=$(hostname -f)"
 ```
 
-### Variables
-
-| Variable | Meaning, default |
-|---|---|
-| `CUTEFISH_RDP_USER` / `CUTEFISH_RDP_PASSWORD` | One RDP user; required unless `CUTEFISH_RDP_CREDENTIALS` is set. |
-| `CUTEFISH_RDP_CREDENTIALS` | Encrypted multi-user credentials file; takes priority over the pair above. Its key file defaults to `credentials.key` next to it. |
-| `CUTEFISH_RDP_LISTEN` | Listen address, default `127.0.0.1:3389`. |
-| `CUTEFISH_RDP_ALLOW_LAN` | Off by default; set to `1` to allow non-loopback listening. |
-| `CUTEFISH_RDP_CERT` | Certificate file path, default `/tmp/cutefish-rdp-server/cert.pem`. A missing pair is generated self-signed. |
-| `CUTEFISH_RDP_MAX_FPS` | Capture frame rate cap, 1–60, default 10. |
-| `CUTEFISH_RDP_OUTPUT` | Monitor to capture: a `wl_output` name such as `HDMI-A-1`, or a 1-based index; default the first monitor. |
-| `CUTEFISH_RDP_CLIPBOARD_MAX` | Clipboard payload limit in bytes, default 20 MiB; accepts 1 MiB–4 GiB. |
-| `CUTEFISH_RDP_LOG` | `tracing` filter, default `info`. |
+Note `--cert` is the **full path to `cert.pem`**, not the containing
+directory.
 
 A tray icon (StatusNotifierItem) lets you start/stop the service and switch
 monitors on the fly; UI text follows the system locale (English/Chinese).
@@ -106,6 +131,10 @@ To verify the environment without a client:
 cutefish-rdp-server --probe         # connect, capture one frame, print geometry
 cutefish-rdp-server --probe-input   # additionally request control and move the pointer
 ```
+
+`cutefish-rdp-server benchmark [frames]` measures this machine's frame-encoding
+capability (conversion, YUV, and H.264 time at several resolutions). It is a
+standalone diagnostic tool and never changes service settings.
 
 ## Compositor authorization
 
@@ -121,12 +150,14 @@ and the same UID. Two ways in:
 For unattended startup without the authorization dialog, the compositor's
 remembered-apps mechanism keys on the requesting process's parent executable
 and its file signature. The Rust launcher at
-[`src/bin/launcher.rs`](src/bin/launcher.rs) (built by `cargo build --release`)
-is that stable parent process; pre-register it in
-`~/.config/cutefish/compositor.conf` —
+[`src/bin/launcher.rs`](src/bin/launcher.rs) (built by
+`./scripts/build.sh build --release`) is that stable parent process;
+pre-register it in `~/.config/cutefish/compositor.conf` —
 [`scripts/refresh_allowed_apps.py`](scripts/refresh_allowed_apps.py) writes the
 entry with the correct escaping and signature (a compositor restart is
-required afterwards). Without authorization the compositor rejects capture
+required afterwards). **Replacing the launcher changes its file signature,
+so re-run the helper after every redeploy** — otherwise startup stalls at an
+authorization prompt. Without authorization the compositor rejects capture
 and input requests, and the server reports that instead of retrying.
 
 ## Notes
@@ -136,6 +167,9 @@ and input requests, and the server reports that instead of retrying.
   `ironrdp` 0.17 predates the fix for 32bpp pointers with an empty AND mask
   (Devolutions/IronRDP#2108). Read-only pin, not a fork.
 - Architecture and module layout: [`AGENTS.md`](AGENTS.md).
+- For the full target-machine deployment procedure (including the compositor
+  grant and the launcher file signature), see `docs/DEPLOYMENT.md` in the
+  working tree; it is an internal document kept outside this repository.
 
 ## License
 

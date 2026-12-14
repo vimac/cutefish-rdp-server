@@ -149,15 +149,17 @@ Usage: cutefish-rdp-server [OPTIONS] [COMMAND]
 Options:
   --listen <ADDR>           Listen address (default 127.0.0.1:3389)
   --allow-lan               Allow non-loopback listen addresses
-  --cert <PATH>             TLS certificate directory (default /tmp/cutefish-rdp-server)
-  --user <USER>             RDP username
-  --password <PASS>         RDP password
-  --credentials <PATH>      username:password file (takes priority over --user/--password)
+  --cert <PATH>             TLS certificate file (default /tmp/cutefish-rdp-server/cert.pem;
+                            key.pem is read from the same directory, mode 0600)
+  --user <USER>             RDP username (quick start only)
+  --password <PASS>         RDP password (quick start only)
+  --credentials <PATH>      Encrypted multi-user credentials file, created with
+                            the credentials subcommand; takes priority over user/password
   --max-fps <N>             Capture fps, 1-60 (default 10)
   --output <NAME>           wl_output name to capture (default: first)
   --clipboard-max <BYTES>   Clipboard payload ceiling (default 20 MiB)
-  --probe                   Enumerate Wayland globals without listening
-  --probe-input             Probe input-control protocol
+  --probe                   Connect, capture one frame, print geometry; no listener
+  --probe-input             As --probe, plus request control and move the pointer
 
 Commands:
   benchmark [FRAMES]        Measure local frame-encoding capability
