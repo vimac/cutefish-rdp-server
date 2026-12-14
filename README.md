@@ -33,20 +33,20 @@ Both binaries land in `target/release/`: `cutefish-rdp-server` and the tiny
 
 ## Quick start
 
-Start it **inside the graphical session it captures**. This is the shortest
-path to see it work — one user with the password passed as an argument:
+Run this in a terminal **inside the graphical session you want to share**.
+The session already provides `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`, so no
+environment setup is needed:
 
 ```bash
-WAYLAND_DISPLAY=cutefish-0 \
 cutefish-rdp-server --listen 127.0.0.1:3389 \
     --user <username> --password <password>
 ```
 
-`XDG_RUNTIME_DIR` is only needed when your launcher does not set it; the
-server falls back to `/run/user/<uid>`. This form is fine for a local trial,
-but the password is visible in the process list and in your shell history —
-use the credentials file below for anything lasting. If you want to reach the
-server from another machine, add `--allow-lan` and bind a non-loopback address.
+This is for a local trial only: the password appears in the process list and
+in shell history. For a lasting setup, use the encrypted credentials file
+described in [Recommended setup](#recommended-setup-credentials-file). To
+accept clients from other machines, add `--allow-lan` and bind a non-loopback
+address.
 
 ## Recommended setup (credentials file)
 
@@ -127,15 +127,25 @@ Notes specific to this setup:
   authorization prompt. `scripts/deploy.sh` performs this sequence for
   direct-start deployments; do it manually when running under systemd.
 
-## Options
+## Reference
 
-Every service setting is a command-line argument. The only environment
-inputs are the compositor session variables (`WAYLAND_DISPLAY`,
-`XDG_RUNTIME_DIR`) and the optional `CUTEFISH_RDP_LOG` tracing filter.
+### Commands
+
+`serve` is the default: with no command, the arguments below apply directly
+(`cutefish-rdp-server --max-fps 30` equals `cutefish-rdp-server serve --max-fps 30`).
+
+| Command | Purpose |
+|---|---|
+| `serve` | Run the RDP server (default; options below). |
+| `benchmark [FRAMES]` | Measure local frame-encoding capability; a diagnostic tool that never changes service settings. |
+| `credentials <FILE> <list\|add USER\|remove USER>` | Manage the encrypted multi-user credentials file. |
+| `help` | Print command-line help. |
+
+### `serve` options
 
 | Option | Meaning, default |
 |---|---|
-| `--user` / `--password` | One RDP user; for quick starts only. |
+| `--user <USER>` / `--password <PASS>` | Single RDP user; for quick starts only. |
 | `--credentials <PATH>` | Encrypted multi-user credentials file; takes priority over `--user`/`--password`. |
 | `--listen <ADDR>` | Listen address, default `127.0.0.1:3389`. |
 | `--allow-lan` | Off by default; required to listen on a non-loopback address. |
@@ -143,9 +153,18 @@ inputs are the compositor session variables (`WAYLAND_DISPLAY`,
 | `--max-fps <N>` | Capture frame rate cap, 1–60, default 10. |
 | `--output <NAME>` | Monitor to capture: a `wl_output` name such as `HDMI-A-1`, or a 1-based index; default the first monitor. |
 | `--clipboard-max <BYTES>` | Clipboard payload ceiling in bytes, default 20 MiB; accepts 1 MiB–4 GiB. |
-| `--probe` / `--probe-input` | Verify the environment without a client (see below). |
+| `--probe` | Connect, capture one frame, print geometry, then exit; no listener. |
+| `--probe-input` | As `--probe`, plus request control and move the pointer. |
 
-Run `cutefish-rdp-server --help` for the full list.
+### Environment variables
+
+Only these are read from the environment; everything else is a `serve` option.
+
+| Variable | Meaning, default |
+|---|---|
+| `WAYLAND_DISPLAY` | Compositor socket name, e.g. `cutefish-0`. Supplied by the graphical session; required. |
+| `XDG_RUNTIME_DIR` | Runtime directory holding the Wayland socket. Supplied by the session; falls back to `/run/user/<uid>`. |
+| `CUTEFISH_RDP_LOG` | `tracing` filter, default `info`. |
 
 ### TLS certificate
 
@@ -174,9 +193,8 @@ cutefish-rdp-server --probe         # connect, capture one frame, print geometry
 cutefish-rdp-server --probe-input   # additionally request control and move the pointer
 ```
 
-`cutefish-rdp-server benchmark [frames]` measures this machine's frame-encoding
-capability (conversion, YUV, and H.264 time at several resolutions). It is a
-standalone diagnostic tool and never changes service settings.
+`cutefish-rdp-server benchmark [frames]` reports conversion, YUV, and H.264
+encoding time at several resolutions, to gauge the host's encoding ceiling.
 
 ## Compositor authorization
 

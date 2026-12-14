@@ -35,33 +35,34 @@ pub enum Command {
 /// Parse arguments into a command. `--key value` and `--key=value` both work.
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
     let args: Vec<String> = args.into_iter().collect();
-    if args.is_empty() {
-        return Ok(Command::Help);
-    }
-    match args[0].as_str() {
-        "credentials" => return Ok(Command::Credentials),
-        "benchmark" => {
-            let frames = match args.get(1) {
-                None => 60,
-                Some(value) => value.parse().map_err(|_| Error::InvalidConfig {
-                    reason: "benchmark frames must be a positive integer".into(),
-                })?,
-            };
-            if frames == 0 || args.len() > 2 {
-                return Err(Error::InvalidConfig {
-                    reason: "usage: cutefish-rdp-server benchmark [frames]".into(),
-                });
+    // `serve` is the default command: options may be given with or without it.
+    let mut i = 0;
+    if let Some(first) = args.first().map(String::as_str) {
+        match first {
+            "credentials" => return Ok(Command::Credentials),
+            "benchmark" => {
+                let frames = match args.get(1) {
+                    None => 60,
+                    Some(value) => value.parse().map_err(|_| Error::InvalidConfig {
+                        reason: "benchmark frames must be a positive integer".into(),
+                    })?,
+                };
+                if frames == 0 || args.len() > 2 {
+                    return Err(Error::InvalidConfig {
+                        reason: "usage: cutefish-rdp-server benchmark [frames]".into(),
+                    });
+                }
+                return Ok(Command::Benchmark { frames });
             }
-            return Ok(Command::Benchmark { frames });
+            "help" | "--help" | "-h" => return Ok(Command::Help),
+            "serve" => i = 1,
+            _ => {}
         }
-        "help" | "--help" | "-h" => return Ok(Command::Help),
-        _ => {}
     }
 
     let mut config = Config::for_probe();
     let mut probe = false;
     let mut probe_input = false;
-    let mut i = 0;
     while i < args.len() {
         let (key, inline) = match args[i].split_once('=') {
             Some((key, value)) => (key, Some(value.to_string())),
@@ -144,9 +145,20 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
 
 pub fn usage() -> &'static str {
     "\
-Usage: cutefish-rdp-server [OPTIONS] [COMMAND]
+Usage: cutefish-rdp-server [serve] [OPTIONS]
+       cutefish-rdp-server <COMMAND> [ARGS]
 
-Options:
+With no command (or with `serve`), the RDP server runs with the options below.
+`serve` is implicit, so `cutefish-rdp-server --max-fps 30` and
+`cutefish-rdp-server serve --max-fps 30` are equivalent.
+
+Commands:
+  serve [OPTIONS]           Run the RDP server (default)
+  benchmark [FRAMES]        Measure local frame-encoding capability
+  credentials <...>         Manage the encrypted credentials file
+  help                      Show this help
+
+Serve options:
   --listen <ADDR>           Listen address (default 127.0.0.1:3389)
   --allow-lan               Allow non-loopback listen addresses
   --cert <PATH>             TLS certificate file (default /tmp/cutefish-rdp-server/cert.pem;
@@ -160,11 +172,6 @@ Options:
   --clipboard-max <BYTES>   Clipboard payload ceiling (default 20 MiB)
   --probe                   Connect, capture one frame, print geometry; no listener
   --probe-input             As --probe, plus request control and move the pointer
-
-Commands:
-  benchmark [FRAMES]        Measure local frame-encoding capability
-  credentials <...>         Manage the credentials file
-  help                      Show this help
 
 Environment (session-provided):
   WAYLAND_DISPLAY, XDG_RUNTIME_DIR   Compositor session
@@ -377,6 +384,32 @@ mod tests {
             }
             _ => panic!("expected Serve"),
         }
+    }
+
+    #[test]
+    fn serve_is_implicit_and_explicit() {
+        let base = vec![
+            "--user".to_string(),
+            "u".into(),
+            "--password".into(),
+            "p".into(),
+        ];
+        let mut implicit = base.clone();
+        implicit.extend(["--max-fps".into(), "24".into()]);
+        let mut explicit = vec!["serve".to_string()];
+        explicit.extend(base);
+        explicit.extend(["--max-fps".into(), "24".into()]);
+        match (parse(implicit).unwrap(), parse(explicit).unwrap()) {
+            (Command::Serve(a), Command::Serve(b)) => {
+                assert_eq!(a.max_fps, 24);
+                assert_eq!(b.max_fps, 24);
+            }
+            _ => panic!("both forms must parse as Serve"),
+        }
+        // No arguments means Serve with defaults; it is rejected for missing
+        // credentials rather than showing help, proving Serve is the default.
+        let err = parse(Vec::<String>::new()).unwrap_err();
+        assert!(format!("{err}").contains("credentials"));
     }
 
     #[test]
