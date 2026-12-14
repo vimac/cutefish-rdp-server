@@ -1,5 +1,6 @@
 //! cutefish-rdp-server: share the current physical Cutefish desktop over RDP.
 
+mod cli;
 mod clipboard;
 mod config;
 mod credentials;
@@ -138,30 +139,33 @@ async fn wait_capture_rebuild(
 
 async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // The credentials manager works without a desktop or a configuration.
+
+    // Credentials and benchmark work without a desktop or a configuration.
     if args.first().map(String::as_str) == Some("credentials") {
         let rest = args[1..].to_vec();
         let code = credentials::run_cli(rest.into_iter());
         std::process::exit(code);
     }
+    let command = cli::parse(args)?;
+    match &command {
+        cli::Command::Benchmark { frames } => {
+            cli::run_benchmark(*frames);
+            return Ok(());
+        }
+        cli::Command::Help => {
+            println!("{}", cli::usage());
+            return Ok(());
+        }
+        cli::Command::Credentials => unreachable!("handled above"),
+        cli::Command::Serve(_) | cli::Command::Probe { .. } => {}
+    }
 
     logging::init()?;
 
-    let probe = args.iter().any(|arg| arg == "--probe");
-    let probe_input = args.iter().any(|arg| arg == "--probe-input");
-    if let Some(_other) = args
-        .iter()
-        .find(|arg| *arg != "--probe" && *arg != "--probe-input")
-    {
-        return Err(Error::InvalidConfig {
-            reason: "unknown argument; supported: --probe, --probe-input and credentials".into(),
-        });
-    }
-
-    let config = if probe || probe_input {
-        Config::for_probe()
-    } else {
-        Config::from_environment()?
+    let (config, probe, probe_input) = match command {
+        cli::Command::Serve(config) => (config, false, false),
+        cli::Command::Probe { input } => (Config::for_probe(), true, input),
+        _ => unreachable!("handled above"),
     };
     config.validate()?;
 

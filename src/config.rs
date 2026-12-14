@@ -1,7 +1,7 @@
 //! Configuration must be fully validated before startup; default values must
-//! never mask missing security-critical settings.
+//! never mask missing security-critical settings. Values come from the
+//! command line (see `cli.rs`); no service setting is read from the environment.
 
-use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -61,83 +61,28 @@ impl Config {
         }
     }
 
-    pub fn from_environment() -> Result<Self> {
-        let mut config = Self::for_probe();
-        if let Some(value) = env::var_os("CUTEFISH_RDP_LISTEN") {
-            config.listen = value
-                .to_string_lossy()
-                .parse()
-                .map_err(|_| Error::InvalidConfig {
-                    reason: "CUTEFISH_RDP_LISTEN must be a socket address like 127.0.0.1:3389"
-                        .into(),
-                })?;
-        }
-        config.allow_lan = env::var_os("CUTEFISH_RDP_ALLOW_LAN").is_some_and(|v| v == "1");
-        if let Some(value) = env::var_os("CUTEFISH_RDP_CERT") {
-            config.cert = PathBuf::from(value);
-        }
-        config.username = env::var("CUTEFISH_RDP_USER").unwrap_or_default();
-        config.password = env::var("CUTEFISH_RDP_PASSWORD").unwrap_or_default();
-        config.credentials = env::var_os("CUTEFISH_RDP_CREDENTIALS")
-            .map(PathBuf::from)
-            .filter(|path| !path.as_os_str().is_empty());
-        if let Some(value) = env::var_os("CUTEFISH_RDP_MAX_FPS") {
-            config.max_fps = value
-                .to_string_lossy()
-                .parse()
-                .map_err(|_| Error::InvalidConfig {
-                    reason: "CUTEFISH_RDP_MAX_FPS must be a number between 1 and 60".into(),
-                })?;
-        }
-        config.output = env::var_os("CUTEFISH_RDP_OUTPUT")
-            .map(|value| value.to_string_lossy().trim().to_string())
-            .filter(|value| !value.is_empty());
-        if let Some(value) = env::var_os("CUTEFISH_RDP_CLIPBOARD_MAX") {
-            let parsed = value.to_string_lossy().trim().parse::<u64>().map_err(|_| {
-                Error::InvalidConfig {
-                    reason: "CUTEFISH_RDP_CLIPBOARD_MAX must be a number of bytes".into(),
-                }
-            })?;
-            if !(MIN_CLIPBOARD_MAX_BYTES..=MAX_CLIPBOARD_MAX_BYTES).contains(&parsed) {
-                return Err(Error::InvalidConfig {
-                    reason: format!(
-                        "CUTEFISH_RDP_CLIPBOARD_MAX must be between {} and {} bytes; the default is {}",
-                        MIN_CLIPBOARD_MAX_BYTES,
-                        MAX_CLIPBOARD_MAX_BYTES,
-                        DEFAULT_CLIPBOARD_MAX_BYTES
-                    ),
-                });
-            }
-            config.clipboard_max_bytes = parsed;
-        }
-        config.validate_listener()?;
-        Ok(config)
-    }
-
     pub fn validate(&self) -> Result<()> {
         if !self.allow_lan && !self.listen.ip().is_loopback() {
             return Err(Error::InvalidConfig {
-                reason:
-                    "non-loopback listen address requires CUTEFISH_RDP_ALLOW_LAN=1 and a password"
-                        .into(),
+                reason: "non-loopback listen address requires --allow-lan and credentials".into(),
             });
         }
         Ok(())
     }
 
-    fn validate_listener(&self) -> Result<()> {
+    pub(crate) fn validate_listener(&self) -> Result<()> {
         self.validate()?;
         // A credentials file replaces the single pair; it takes priority when
         // both are set.
         let has_pair = !self.username.is_empty() && !self.password.is_empty();
         if !has_pair && self.credentials.is_none() {
             return Err(Error::RdpConfig {
-                reason: "set CUTEFISH_RDP_CREDENTIALS, or both CUTEFISH_RDP_USER and CUTEFISH_RDP_PASSWORD".into(),
+                reason: "set --credentials, or both --user and --password".into(),
             });
         }
         if !(1..=60).contains(&self.max_fps) {
             return Err(Error::InvalidConfig {
-                reason: "CUTEFISH_RDP_MAX_FPS must be between 1 and 60".into(),
+                reason: "--max-fps must be between 1 and 60".into(),
             });
         }
         Ok(())

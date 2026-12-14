@@ -1,3 +1,4 @@
 target/
 .cargo-cache/
 tools/cutefish-rdp-launcher
+cutefish-rdp-launcher
