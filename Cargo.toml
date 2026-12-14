@@ -14,6 +14,9 @@ description = "Native Wayland RDP server for the Cutefish desktop"
 ironrdp = { git = "https://github.com/Devolutions/IronRDP.git", rev = "1e2c37e652ac1bdebcf7522fe31eaad7938e06b7", features = ["server", "connector", "graphics"] }
 ironrdp-server = { git = "https://github.com/Devolutions/IronRDP.git", rev = "1e2c37e652ac1bdebcf7522fe31eaad7938e06b7", features = ["egfx"] }
 ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP.git", rev = "1e2c37e652ac1bdebcf7522fe31eaad7938e06b7", features = ["openh264-bundled"] }
+# Direct access to OpenH264 so we can tune the encoder for screen content
+# (IronRDP's OpenH264Encoder wrapper only exposes the camera-tuned defaults).
+openh264 = { version = "0.9.10", features = ["source"] }
 ironrdp-dvc = { git = "https://github.com/Devolutions/IronRDP.git", rev = "1e2c37e652ac1bdebcf7522fe31eaad7938e06b7" }
 ironrdp-svc = { git = "https://github.com/Devolutions/IronRDP.git", rev = "1e2c37e652ac1bdebcf7522fe31eaad7938e06b7" }
 # CLIPRDR protocol state machine + format conversion (PNG <-> DIB, HTML).

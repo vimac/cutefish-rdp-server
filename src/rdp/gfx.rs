@@ -11,15 +11,61 @@ use ironrdp::server::{
     ServerEventSender,
 };
 use ironrdp_dvc::encode_dvc_messages;
-use ironrdp_egfx::encode::{EncodeFrame, H264Encoder, OpenH264Encoder};
 use ironrdp_egfx::pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet};
 use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
 use ironrdp_svc::ChannelFlags;
+use openh264::encoder::{
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, RateControlMode, UsageType,
+};
+use openh264::formats::{RgbaSliceU8, YUVBuffer};
+use openh264::OpenH264API;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
 use crate::frame::FrameSlot;
 use crate::wayland::capture::Frame;
+
+/// Target frame rate used to tune the encoder's rate control. Matches the
+/// capture-side `CUTEFISH_RDP_MAX_FPS` in the common deployment.
+const ENCODER_FPS: f32 = 30.0;
+/// Screen content needs far more than OpenH264's camera default (120 kbps).
+const ENCODER_BITRATE_BPS: u32 = 8_000_000;
+
+/// H.264 encoder tuned for screen sharing. IronRDP's `OpenH264Encoder` wrapper
+/// hard-codes camera defaults (120 kbps, single thread, skip frames, Medium
+/// complexity) which cap throughput around 10 fps; we construct the same
+/// encoder with screen-appropriate settings instead.
+struct ScreenEncoder {
+    inner: Encoder,
+}
+
+impl ScreenEncoder {
+    fn new() -> std::result::Result<Self, openh264::Error> {
+        let config = EncoderConfig::new()
+            .bitrate(BitRate::from_bps(ENCODER_BITRATE_BPS))
+            .max_frame_rate(FrameRate::from_hz(ENCODER_FPS))
+            .usage_type(UsageType::ScreenContentRealTime)
+            .rate_control_mode(RateControlMode::Bitrate)
+            .complexity(Complexity::Low)
+            .skip_frames(false)
+            .num_threads(2);
+        let inner = Encoder::with_api_config(OpenH264API::from_source(), config)?;
+        Ok(Self { inner })
+    }
+
+    /// Encode an RGBA frame; returns the H.264 bitstream (empty means the
+    /// codec emitted no frame).
+    fn encode(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> std::result::Result<Vec<u8>, openh264::Error> {
+        let rgba_slice = RgbaSliceU8::new(rgba, (width as usize, height as usize));
+        let yuv = YUVBuffer::from_rgb_source(rgba_slice);
+        Ok(self.inner.encode(&yuv)?.to_vec())
+    }
+}
 
 /// Sender for server events (used to push encoded EGFX messages to the
 /// connection once the dynamic channel is up).
@@ -61,9 +107,10 @@ impl GfxServerFactory for GfxFactory {
         // only ship changed regions and do not need ZGFX.
         let mut server = GraphicsPipelineServer::new(Box::new(GfxHandler));
         // GNOME Remote Desktop's frame controller limits frames in flight to
-        // RTT x fps + 2; three frames is right for 10 fps on a LAN and keeps
-        // the client decode queue from piling up into half a second of delay.
-        server.set_max_frames_in_flight(3);
+        // RTT x fps + 2. On a LAN (~10 ms RTT) at 30 fps that is ~5, but we
+        // leave headroom for slower clients; too small a window throttles the
+        // pipeline even when encoding is fast.
+        server.set_max_frames_in_flight(8);
         let server = Arc::new(Mutex::new(server));
         Some((GfxDvcBridge::new(Arc::clone(&server)), server))
     }
@@ -131,7 +178,7 @@ pub fn spawn_egfx_pump(
         let mut last_frame_at = started;
         let mut surface = None;
         let mut clearcodec = ClearCodecEncoder::new();
-        let mut encoder: Option<OpenH264Encoder> = None;
+        let mut encoder: Option<ScreenEncoder> = None;
         while let Some(frame) = frames.take().await {
             let now = Instant::now();
             tracing::debug!(
@@ -191,66 +238,82 @@ pub fn spawn_egfx_pump(
             };
 
             let timestamp = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
-            let messages = {
-                let mut gfx = handle.lock().expect("EGFX server lock poisoned");
-                if avc420 {
-                    if encoder.is_none() {
-                        match OpenH264Encoder::new() {
-                            Ok(enc) => encoder = Some(enc),
-                            Err(err) => {
-                                tracing::error!(error = %err, "cannot create in-process H.264 encoder");
-                                break;
-                            }
-                        }
-                    }
-                    // SHM Xrgb8888 stores B,G,R,X; OpenH264 needs RGBA, so
-                    // swap R/B per pixel and make X opaque alpha.
-                    let rgba = rgba_from_bgrx(&frame);
-                    let encode_frame = EncodeFrame {
-                        data: &rgba,
-                        width: u32::from(frame.width),
-                        height: u32::from(frame.height),
-                    };
-                    let bitstream = match encoder
-                        .as_mut()
-                        .expect("encoder initialized")
-                        .encode(encode_frame)
-                    {
-                        Ok(data) => data,
+
+            // Encode OUTSIDE the EGFX mutex: H.264 encoding is the slowest
+            // stage, and holding the lock blocks the client's frame-ack
+            // processing (which needs the same lock), throttling throughput.
+            enum Encoded {
+                Avc(Vec<u8>),
+                Clear(Vec<u8>),
+            }
+            let encoded = if avc420 {
+                if encoder.is_none() {
+                    match ScreenEncoder::new() {
+                        Ok(enc) => encoder = Some(enc),
                         Err(err) => {
-                            tracing::error!(error = %err, "in-process H.264 encode failed");
+                            tracing::error!(error = %err, "cannot create in-process H.264 encoder");
                             break;
                         }
-                    };
-                    if bitstream.is_empty() {
-                        tracing::debug!("encoder skipped unchanged frame");
-                        continue;
                     }
-                    let regions = [Avc420Region::full_frame(frame.width, frame.height, 22)];
-                    if gfx
-                        .send_avc420_frame(_surface_id, &bitstream, &regions, timestamp)
-                        .is_none()
-                    {
-                        tracing::warn!("EGFX rejected H.264 frame");
-                        continue;
+                }
+                // SHM Xrgb8888 stores B,G,R,X; OpenH264 needs RGBA, so swap
+                // R/B per pixel and make X opaque alpha.
+                let rgba = rgba_from_bgrx(&frame);
+                let encode_started = Instant::now();
+                let bitstream = match encoder.as_mut().expect("encoder initialized").encode(
+                    &rgba,
+                    u32::from(frame.width),
+                    u32::from(frame.height),
+                ) {
+                    Ok(data) => data,
+                    Err(err) => {
+                        tracing::error!(error = %err, "in-process H.264 encode failed");
+                        break;
                     }
-                } else {
-                    // Windows App may negotiate only base EGFX (no AVC).
-                    // ClearCodec is mandatory in every EGFX version, encodes
-                    // in-process and adds no pipeline latency.
-                    let bitmap = clearcodec.encode(&frame.bgra, frame.width, frame.height);
-                    let rect = ExclusiveRectangle {
-                        left: 0,
-                        top: 0,
-                        right: frame.width,
-                        bottom: frame.height,
-                    };
-                    if gfx
-                        .send_clearcodec_frame(_surface_id, rect, bitmap, timestamp)
-                        .is_none()
-                    {
-                        tracing::warn!("EGFX rejected ClearCodec frame");
-                        continue;
+                };
+                let encode_ms = encode_started.elapsed().as_millis();
+                if encode_ms > 20 {
+                    tracing::warn!(encode_ms, "H.264 encode is slow");
+                }
+                if bitstream.is_empty() {
+                    tracing::debug!("encoder emitted no frame for this input");
+                    continue;
+                }
+                Encoded::Avc(bitstream)
+            } else {
+                // Windows App may negotiate only base EGFX (no AVC).
+                let bitmap = clearcodec.encode(&frame.bgra, frame.width, frame.height);
+                Encoded::Clear(bitmap)
+            };
+
+            // Only the short send+drain path holds the lock.
+            let messages = {
+                let mut gfx = handle.lock().expect("EGFX server lock poisoned");
+                match encoded {
+                    Encoded::Avc(bitstream) => {
+                        let regions = [Avc420Region::full_frame(frame.width, frame.height, 22)];
+                        if gfx
+                            .send_avc420_frame(_surface_id, &bitstream, &regions, timestamp)
+                            .is_none()
+                        {
+                            tracing::warn!("EGFX rejected H.264 frame (in-flight window full)");
+                            continue;
+                        }
+                    }
+                    Encoded::Clear(bitmap) => {
+                        let rect = ExclusiveRectangle {
+                            left: 0,
+                            top: 0,
+                            right: frame.width,
+                            bottom: frame.height,
+                        };
+                        if gfx
+                            .send_clearcodec_frame(_surface_id, rect, bitmap, timestamp)
+                            .is_none()
+                        {
+                            tracing::warn!("EGFX rejected ClearCodec frame");
+                            continue;
+                        }
                     }
                 }
                 gfx.drain_output()

@@ -705,6 +705,7 @@ dependencies = [
  "ksni",
  "libc",
  "memmap2",
+ "openh264",
  "rand 0.9.5",
  "rcgen",
  "rpassword",
