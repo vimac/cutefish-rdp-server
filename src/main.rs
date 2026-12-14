@@ -47,6 +47,7 @@ fn wayland_worker(
     max_fps: u8,
 ) {
     let interval = Duration::from_millis(1000 / u64::from(max_fps));
+    let mut rebuild_failures = 0u32;
     let mut capture = match CaptureSession::new(&mut desktop, &output) {
         Ok(capture) => capture,
         Err(err) => {
@@ -86,10 +87,43 @@ fn wayland_worker(
         }
         let started = std::time::Instant::now();
         match capture.next_frame(&mut desktop) {
-            Ok(frame) => frames.publish(frame),
+            Ok(frame) => {
+                rebuild_failures = 0;
+                frames.publish(frame);
+            }
             Err(err) => {
-                tracing::error!(error = %err, "screen capture failed; stopping Wayland worker");
-                return;
+                // A display-mode change makes the compositor reject the
+                // buffer we allocated at the old size ("compositor rejected
+                // the frame"). Recreate the capture session so it allocates
+                // a buffer at the new size; the new frames then carry a new
+                // size, which the display handler turns into a Resize for
+                // connected clients. Never exit the worker over a transient
+                // rejection: that left the RDP session black with no frames.
+                rebuild_failures += 1;
+                tracing::warn!(
+                    error = %err,
+                    attempt = rebuild_failures,
+                    "capture failed; rebuilding the capture session"
+                );
+                if rebuild_failures > 5 {
+                    tracing::error!(
+                        "capture kept failing after 5 rebuilds; stopping Wayland worker"
+                    );
+                    return;
+                }
+                match CaptureSession::new(&mut desktop, &output) {
+                    Ok(session) => {
+                        capture = session;
+                        tracing::info!("capture session rebuilt after a capture failure");
+                    }
+                    Err(rebuild_err) => {
+                        tracing::error!(
+                            error = %rebuild_err,
+                            "cannot rebuild the capture session"
+                        );
+                        return;
+                    }
+                }
             }
         }
         // Sleep only for the remainder of the target frame interval instead of
