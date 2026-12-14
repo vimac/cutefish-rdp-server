@@ -73,11 +73,27 @@ impl Config {
     pub(crate) fn validate_listener(&self) -> Result<()> {
         self.validate()?;
         // A credentials file replaces the single pair; it takes priority when
-        // both are set.
-        let has_pair = !self.username.is_empty() && !self.password.is_empty();
+        // both are set. Give an actionable error rather than just naming the
+        // missing flag: a first-time user should be able to copy a command.
+        let has_user = !self.username.is_empty();
+        let has_password = !self.password.is_empty();
+        let has_pair = has_user && has_password;
         if !has_pair && self.credentials.is_none() {
+            let detail = match (has_user, has_password) {
+                (true, false) => "--user was given but --password was not".to_string(),
+                (false, true) => "--password was given but --user was not".to_string(),
+                (false, false) => "no RDP credentials were configured".to_string(),
+                (true, true) => unreachable!(),
+            };
             return Err(Error::RdpConfig {
-                reason: "set --credentials, or both --user and --password".into(),
+                reason: format!(
+                    "{detail}. Choose one of:\n  \
+                     quick start:  cutefish-rdp-server --user <USER> --password <PASS> [options]\n  \
+                     recommended:  cutefish-rdp-server credentials --file <FILE> add <USER>\n  \
+                                   cutefish-rdp-server --credentials <FILE> [options]\n\
+                     The credentials file is AES-256-GCM encrypted and supports multiple users; \
+                     see README \"Recommended setup\"."
+                ),
             });
         }
         if !(1..=60).contains(&self.max_fps) {
@@ -117,6 +133,32 @@ mod tests {
             config.validate_listener(),
             Err(Error::RdpConfig { .. })
         ));
+    }
+
+    #[test]
+    fn missing_credentials_error_gives_copyable_guidance() {
+        let config = Config::for_probe();
+        let err = config.validate_listener().unwrap_err().to_string();
+        assert!(err.contains("no RDP credentials"), "{err}");
+        assert!(err.contains("--user <USER> --password <PASS>"), "{err}");
+        assert!(
+            err.contains("credentials --file <FILE> add <USER>"),
+            "{err}"
+        );
+        assert!(err.contains("--credentials <FILE>"), "{err}");
+    }
+
+    #[test]
+    fn half_pair_error_names_the_missing_flag() {
+        let mut config = Config::for_probe();
+        config.username = "alice".into();
+        let err = config.validate_listener().unwrap_err().to_string();
+        assert!(err.contains("--password was not"), "{err}");
+
+        let mut config = Config::for_probe();
+        config.password = "secret".into();
+        let err = config.validate_listener().unwrap_err().to_string();
+        assert!(err.contains("--user was not"), "{err}");
     }
 
     #[test]

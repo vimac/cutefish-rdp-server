@@ -54,9 +54,9 @@ For real use, store users in an **encrypted credentials file** instead of
 passing a password as an argument:
 
 ```bash
-cutefish-rdp-server credentials /var/lib/cutefish-rdp/credentials add <username>
-cutefish-rdp-server credentials /var/lib/cutefish-rdp/credentials list
-cutefish-rdp-server credentials /var/lib/cutefish-rdp/credentials remove <username>
+cutefish-rdp-server credentials --file /var/lib/cutefish-rdp/credentials add <username>
+cutefish-rdp-server credentials --file /var/lib/cutefish-rdp/credentials list
+cutefish-rdp-server credentials --file /var/lib/cutefish-rdp/credentials remove <username>
 ```
 
 `add` prompts for the password without echoing (a piped line also works).
@@ -138,7 +138,7 @@ Notes specific to this setup:
 |---|---|
 | `serve` | Run the RDP server (default; options below). |
 | `benchmark [FRAMES]` | Measure local frame-encoding capability; a diagnostic tool that never changes service settings. |
-| `credentials <FILE> <list\|add USER\|remove USER>` | Manage the encrypted multi-user credentials file. |
+| `credentials --file <PATH> <list\|add USER\|remove USER>` | Manage the encrypted multi-user credentials file. |
 | `help` | Print command-line help. |
 
 ### `serve` options
@@ -157,8 +157,6 @@ Notes specific to this setup:
 | `--probe-input` | As `--probe`, plus request control and move the pointer. |
 
 ### Environment variables
-
-Only these are read from the environment; everything else is a `serve` option.
 
 | Variable | Meaning, default |
 |---|---|

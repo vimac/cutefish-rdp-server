@@ -263,83 +263,109 @@ pub fn verify(entries: &[Entry], username: &str, password: &str) -> bool {
         .any(|entry| entry.username == bare && constant_time_eq(&entry.password, password))
 }
 
+/// Add or replace one user in the credentials file.
+fn add_user(path: &Path, key: &Path, username: &str) -> std::result::Result<(), String> {
+    if username.contains(':') || username.contains('\n') {
+        return Err("the username must not contain ':' or newlines".into());
+    }
+    // A terminal hides the input; a pipe takes the first input line as-is,
+    // so `printf 'pw\n' | ... credentials --file F add user` works.
+    let password = read_password(username).map_err(|err| err.to_string())?;
+    if password.is_empty() {
+        return Err("the password must not be empty".into());
+    }
+    // A file that does not exist yet starts empty.
+    let mut entries = if path.exists() {
+        read(path, key).map_err(|err| err.to_string())?
+    } else {
+        Vec::new()
+    };
+    if let Some(existing) = entries.iter_mut().find(|entry| entry.username == username) {
+        existing.password = password;
+    } else {
+        entries.push(Entry {
+            username: username.to_string(),
+            password,
+        });
+    }
+    write(path, key, &entries).map_err(|err| err.to_string())?;
+    println!("stored {username}");
+    Ok(())
+}
+
+/// Remove one user from the credentials file.
+fn remove_user(path: &Path, key: &Path, username: &str) -> std::result::Result<(), String> {
+    let mut entries = read(path, key).map_err(|err| err.to_string())?;
+    let before = entries.len();
+    entries.retain(|entry| entry.username != username);
+    if entries.len() == before {
+        return Err(format!("{username} is not in {}", path.display()));
+    }
+    write(path, key, &entries).map_err(|err| err.to_string())?;
+    println!("removed {username}");
+    Ok(())
+}
+
 /// The `credentials` subcommand: manage the file from the terminal.
 ///
 /// Returns the process exit code.
-pub fn run_cli(mut args: impl Iterator<Item = String>) -> i32 {
-    let mut run = || -> std::result::Result<(), String> {
-        let path = args
-            .next()
-            .filter(|arg| !arg.starts_with('-'))
-            .ok_or_else(|| {
-                "usage: cutefish-rdp-server credentials <file> <list|add <user>|remove <user>>"
-                    .to_string()
-            })?;
-        let action = args.next().ok_or_else(|| {
-            "usage: cutefish-rdp-server credentials <file> <list|add <user>|remove <user>>"
-                .to_string()
-        })?;
-        let path = PathBuf::from(path);
-        let key = key_path(&path, None);
-        match action.as_str() {
-            "list" => {
-                for entry in read(&path, &key).map_err(|err| err.to_string())? {
-                    println!("{}", entry.username);
-                }
-                Ok(())
-            }
-            "add" => {
-                let username = args
-                    .next()
-                    .filter(|arg| !arg.starts_with('-'))
-                    .ok_or_else(|| "usage: ... credentials add <username>".to_string())?;
-                if username.contains(':') || username.contains('\n') {
-                    return Err("the username must not contain ':' or newlines".into());
-                }
-                // A terminal hides the input; a pipe takes the first input
-                // line as-is, so `printf 'pw\n' | ... credentials add user` works.
-                let password = read_password(&username).map_err(|err| err.to_string())?;
-                if password.is_empty() {
-                    return Err("the password must not be empty".into());
-                }
-                // A file that does not exist yet starts empty.
-                let mut entries = if path.exists() {
-                    read(&path, &key).map_err(|err| err.to_string())?
-                } else {
-                    Vec::new()
+pub fn run_cli(args: impl Iterator<Item = String>) -> i32 {
+    let usage = || {
+        "usage: cutefish-rdp-server credentials --file <PATH> <list | add <USER> | remove <USER>>"
+            .to_string()
+    };
+    let run = || -> std::result::Result<(), String> {
+        // Option-style flags, matching `serve`: --file PATH / --file=PATH.
+        let mut path: Option<PathBuf> = None;
+        let mut rest = args.peekable();
+        while let Some(arg) = rest.next() {
+            if arg == "--file" {
+                let value = rest.next().ok_or_else(usage)?;
+                path = Some(PathBuf::from(value));
+            } else if let Some(value) = arg.strip_prefix("--file=") {
+                path = Some(PathBuf::from(value));
+            } else if arg.starts_with('-') {
+                return Err(format!("unknown credentials option {arg:?}; {}", usage()));
+            } else {
+                // First non-option token starts the positional action.
+                let mut positionals = vec![arg];
+                positionals.extend(rest);
+                let action = positionals.remove(0);
+                let path = path.ok_or_else(|| format!("--file is required; {}", usage()))?;
+                let key = key_path(&path, None);
+                return match action.as_str() {
+                    "list" => {
+                        if !positionals.is_empty() {
+                            return Err(format!("list takes no arguments; {}", usage()));
+                        }
+                        for entry in read(&path, &key).map_err(|err| err.to_string())? {
+                            println!("{}", entry.username);
+                        }
+                        Ok(())
+                    }
+                    "add" => {
+                        let username = positionals
+                            .into_iter()
+                            .next()
+                            .filter(|arg| !arg.starts_with('-'))
+                            .ok_or_else(|| format!("add needs a username; {}", usage()))?;
+                        return add_user(&path, &key, &username);
+                    }
+                    "remove" => {
+                        let username = positionals
+                            .into_iter()
+                            .next()
+                            .filter(|arg| !arg.starts_with('-'))
+                            .ok_or_else(|| format!("remove needs a username; {}", usage()))?;
+                        return remove_user(&path, &key, &username);
+                    }
+                    other => Err(format!(
+                        "unknown credentials action {other:?}; expected list, add or remove"
+                    )),
                 };
-                if let Some(existing) = entries.iter_mut().find(|entry| entry.username == username)
-                {
-                    existing.password = password;
-                } else {
-                    entries.push(Entry {
-                        username: username.clone(),
-                        password,
-                    });
-                }
-                write(&path, &key, &entries).map_err(|err| err.to_string())?;
-                println!("stored {username}");
-                Ok(())
             }
-            "remove" => {
-                let username = args
-                    .next()
-                    .filter(|arg| !arg.starts_with('-'))
-                    .ok_or_else(|| "usage: ... credentials remove <username>".to_string())?;
-                let mut entries = read(&path, &key).map_err(|err| err.to_string())?;
-                let before = entries.len();
-                entries.retain(|entry| entry.username != username);
-                if entries.len() == before {
-                    return Err(format!("{username} is not in {}", path.display()));
-                }
-                write(&path, &key, &entries).map_err(|err| err.to_string())?;
-                println!("removed {username}");
-                Ok(())
-            }
-            other => Err(format!(
-                "unknown credentials action {other:?}; expected list, add or remove"
-            )),
         }
+        Err(usage())
     };
     match run() {
         Ok(()) => 0,
@@ -384,6 +410,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         directory.join("credentials")
+    }
+
+    #[test]
+    fn cli_requires_file_option_and_parses_both_forms() {
+        let path = fixture("cli-parsing");
+        let key = default_key_path(&path);
+        write(&path, &key, &[]).unwrap();
+        let file = path.to_string_lossy().to_string();
+
+        // No --file: actionable error, no panic.
+        assert_eq!(run_cli(vec!["list".to_string()].into_iter()), 1);
+        // Unknown option is rejected.
+        assert_eq!(
+            run_cli(vec!["--bogus".to_string(), "list".to_string()].into_iter()),
+            1
+        );
+        // Both --file PATH and --file=PATH reach the action. An empty file
+        // makes `list` succeed with no output; a missing one is an error.
+        assert_eq!(
+            run_cli(vec!["--file".to_string(), file.clone(), "list".to_string()].into_iter()),
+            0
+        );
+        assert_eq!(
+            run_cli(vec![format!("--file={file}"), "list".to_string()].into_iter()),
+            0
+        );
     }
 
     #[test]
