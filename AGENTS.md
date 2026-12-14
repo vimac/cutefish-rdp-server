@@ -1,58 +1,86 @@
 # AGENTS.md — cutefish-rdp-server
 
-本文件是本项目的最高约束。所有提交、代码、文档和构建脚本都必须遵守它。
-新增模块时，先在本文件中更新「架构」与「模块边界」，再写代码。
+This file is the highest-authority constraint for this project. Every commit,
+piece of code, document, and build script must comply with it. When adding a new
+module, update the "Architecture" and "Module Boundaries" sections in this file
+before writing the code.
 
-## 1. 目标与非目标
+## 1. Goals and Non-Goals
 
-**目标**：在 Cutefish OS 的现有 Wayland 会话上提供一个 RDP server，
-让 Windows `mstsc` / macOS Windows App / FreeRDP 客户端连接到**当前物理桌面**，
-共享同一套屏幕、键鼠与剪贴板；不替换合成器，不引入 X11 会话。
+**Goal**: provide an RDP server on top of Cutefish OS's existing Wayland
+session, letting Windows `mstsc` / macOS Windows App / FreeRDP clients connect
+to the **current physical desktop** and share the same screen, keyboard/mouse,
+and clipboard. Do not replace the compositor and do not introduce an X11
+session.
 
-**非目标**：
+**Non-goals**:
 
-- 不创建独立的虚拟桌面/多用户会话（那是 VDI，不是 desktop sharing）。
-- 不实现 RDP 协议栈本身；只使用有明确宽松许可证的成熟库。
-- 不修改或 vendoring 任何 GPL / AGPL / BUSL 代码进入本仓库。
-- 构建依赖只存在于 Docker 镜像内，不安装到构建主机上。
+- Do not create a separate virtual desktop or multi-user session (that is VDI,
+  not desktop sharing).
+- Do not implement the RDP protocol stack itself; use only mature libraries
+  with clearly permissive licenses.
+- Do not modify or vendor any GPL / AGPL / BUSL code into this repository.
+- Build dependencies exist only inside the Docker image; never install them on
+  the build host.
 
-## 2. 工程原则（强制）
+## 2. Engineering Principles (Mandatory)
 
-1. **DRY**：协议 XML 只有一份来源；键鼠映射、像素格式转换、错误上下文只在一处实现。
-   Wayland 协议绑定统一用 `wayland-scanner` 生成，不手写重复定义。
-2. **KISS**：一条连接、一个事件循环、一个 frame buffer。每个模块只有一个职责。
-   当前只做 SHM 捕获 + 位图更新；DMA-BUF、H.264、多显示器拼接在验证通过后再加。
-3. **显式错误，清楚的日志**：
-   - 所有 `Result` 的 `Err` 必须带上下文：哪个组件、操作什么、为什么失败、可以做什么。
-   - 用户可见错误用完整句子，禁止只打印错误码或 `None`。
-   - 日志分级：`error` 表示连接/会话失败；`warn` 表示降级但仍可用；
-     `info` 表示状态变化；`debug` 表示逐帧/逐事件。禁止在 `info` 打每帧日志。
-   - 启动失败时必须说明缺失的环境变量、权限或可执行文件，并直接退出，不继续“猜”。
-4. **不使用静默 fallback**：
-   - 配置缺失、权限不足、协议 global 不存在、编码协商失败 → 明确报错并退出/断开该连接。
-   - 禁止 `unwrap_or_default()` 掩盖必需配置；禁止 `catch_unwind`；
-     禁止把错误降级成“空操作”或默认画面。
-   - 唯一允许的降级是**协议协商失败时明确告知客户端并断开**，且必须写 `warn` 日志说明原因。
-5. **安全边界**：
-   - RDP 监听默认只绑定 `127.0.0.1`，显式配置后才监听 LAN。
-   - 永远要求密码或系统用户认证；禁止无认证监听。
-   - 输入注入只通过 `cutefish_computer_control_v1`，由合成器授权；绝不直接写 `/dev/uinput`。
-   - 免弹窗必须走合成器自己的 RememberedApps 机制：用 `src/bin/launcher.rs`（Cargo 构建的 Rust launcher）作为稳定父进程，
-     并把它的路径/文件签名预写进 `compositor.conf`。这是用户显式配置的可信会话，
-     不是绕过授权；任何未登记进程仍会弹窗或被拒绝。
-   - TLS 私钥权限 0600；日志绝不打印密码、hash 或密钥内容。
+1. **DRY**: one source of truth for protocol XML; keyboard/mouse mappings,
+   pixel-format conversions, and error contexts are implemented in exactly one
+   place. Wayland protocol bindings are generated uniformly with
+   `wayland-scanner`; never hand-write duplicate definitions.
+2. **KISS**: one connection, one event loop, one frame buffer. Each module has
+   a single responsibility. For now only SHM capture + bitmap updates;
+   DMA-BUF, H.264, and multi-monitor stitching are added only after the current
+   pipeline is verified.
+3. **Explicit errors, clear logs**:
+   - Every `Result`'s `Err` must carry context: which component, doing what,
+     why it failed, and what can be done about it.
+   - User-visible errors are full sentences; never print only an error code or
+     `None`.
+   - Log levels: `error` means a connection/session failure; `warn` means
+     degraded but still usable; `info` means a state change; `debug` means
+     per-frame/per-event. Never log every frame at `info`.
+   - On startup failure, state the missing configuration, permission, or
+     executable and exit immediately — do not keep "guessing".
+4. **No silent fallbacks**:
+   - Missing configuration, insufficient permissions, a missing protocol
+     global, or failed codec negotiation → report the error explicitly and
+     exit or drop that connection.
+   - Never use `unwrap_or_default()` to mask required configuration; no
+     `catch_unwind`; never downgrade an error into a no-op or a default frame.
+   - The only permitted degradation is to **explicitly notify the client and
+     disconnect when protocol negotiation fails**, and a `warn` log stating
+     the reason is mandatory.
+5. **Security boundaries**:
+   - The RDP listener binds to `127.0.0.1` by default; LAN listening requires
+     explicit configuration.
+   - Always require a password or system user authentication; unauthenticated
+     listening is forbidden.
+   - Input injection goes only through `cutefish_computer_control_v1`,
+     authorized by the compositor; never write directly to `/dev/uinput`.
+   - Prompt-free startup must go through the compositor's own RememberedApps
+     mechanism: use `src/bin/launcher.rs` (the Rust launcher built by Cargo) as
+     the stable parent process and pre-register its path and file signature in
+     `compositor.conf`. This is a user-explicitly-configured trusted session,
+     not a bypass of authorization; any unregistered process still triggers a
+     prompt or is rejected.
+   - TLS private keys are mode 0600; logs must never contain passwords,
+     hashes, or key material.
 
-## 3. 架构
+## 3. Architecture
 
 ```
 RDP client (mstsc / Microsoft RD / FreeRDP)
         │  TLS + RDP
         ▼
 ┌──────────────────────────────────────────────┐
-│ rdp/            IronRDP acceptor + session   │  ← RDP 协议、认证、通道、更新队列
-│   ├─ display    把 capture 的帧转成 EGFX/位图 │
-│   ├─ gfx        EGFX 编码与推流              │
-│   └─ input      把 RDP 输入转成领域事件      │
+│ rdp/            IronRDP acceptor + session   │  <- RDP protocol, auth,
+│   ├─ display    turn captured frames into    │     channels, update queue
+│   │             EGFX/bitmap updates          │
+│   ├─ gfx        EGFX encoding and streaming  │
+│   └─ input      translate RDP input into     │
+│                 domain events                │
 └───────────┬──────────────────────┬───────────┘
             │ Frame { rect, data } │ InputEvent
             ▼                      ▼
@@ -60,108 +88,144 @@ RDP client (mstsc / Microsoft RD / FreeRDP)
 │ capture/          │   │ input/                   │
 │ ext-image-        │   │ cutefish-computer-       │
 │ copy-capture-v1   │   │ control-v1               │
-│ (SHM → BgrX32)    │   │ (motion/button/axis/key) │
+│ (SHM -> BgrX32)   │   │ (motion/button/axis/key) │
 └─────────┬─────────┘   └────────────┬─────────────┘
           │                          │
           └──────── Wayland ─────────┘
                       │
                       ▼
-        cutefish-compositor（信任列表按 /proc/<pid>/exe 校验）
+        cutefish-compositor (trust list checked
+        against /proc/<pid>/exe)
                       │
                       ▼
-              当前物理桌面 / seat
+              current physical desktop / seat
 
-系统指针位图在启动时从已安装的 Xcursor 主题读取（不把第三方受许可证约束的
-美术资源复制进仓库）；解析结果作为领域类型交给 rdp/。
+The system pointer bitmap is read at startup from the installed Xcursor theme
+(no license-restricted third-party artwork is copied into the repository);
+the parsed result is handed to rdp/ as a domain type.
 
-clipboard/（src/clipboard/）：剪贴板领域类型（`mod.rs`：RDP→本地的 `Content`、本地文件条目）、
-  MIME ↔ RDP 格式的唯一映射表（`mime.rs`）、载荷编解码（`adapter.rs`）、
-  URI/路径/描述符互转（`files.rs`）、两侧 bridge（`bridge.rs`）
-rdp/clipboard/：CLIPRDR backend + factory（`backend.rs`、`factory.rs`）、粘贴状态机
-  （`incoming.rs`：决定向客户端取哪些格式（含文件列表），按序配对响应，超时作废未答的
-  请求）、客户端文件下载（`download.rs`，状态每连接一份；剪贴板变化即作废下载）
-wayland/clipboard/：wlr-data-control-v1 客户端（独立线程，wl_display 不跨线程）；
-  `selection.rs` 跟踪哪个 offer 是剪贴板 selection，`transfer.rs` 是管道读写的非阻塞泵与超时
-tray/（src/tray.rs）：托盘图标（StatusNotifierItem），提供服务启动/停止与退出
-frame.rs：只保留最新帧的槽位，Wayland worker 与 RDP 层共享
+clipboard/ (src/clipboard/): clipboard domain types (`mod.rs`: RDP-to-local
+  `Content`, local file entries), the single MIME <-> RDP format mapping table
+  (`mime.rs`), payload encode/decode (`adapter.rs`), URI/path/descriptor
+  conversion (`files.rs`), bridges to both sides (`bridge.rs`)
+rdp/clipboard/: CLIPRDR backend + factory (`backend.rs`, `factory.rs`), paste
+  state machine (`incoming.rs`: decide which formats (including file lists) to
+  request from the client, pair responses in order, expire unanswered
+  requests), client file downloads (`download.rs`, state per connection;
+  invalidated when the clipboard changes)
+wayland/clipboard/: wlr-data-control-v1 client (dedicated thread; wl_display
+  never crosses threads); `selection.rs` tracks which offer is the clipboard
+  selection, `transfer.rs` is the non-blocking pipe read/write pump with
+  timeouts
+tray/ (src/tray.rs): tray icon (StatusNotifierItem) exposing service start/stop
+  and quit
+frame.rs: latest-frame-only slot shared between the Wayland worker and RDP
 ```
 
-**数据流不跨层反向调用**：`rdp/` 只消费 `capture/` 的帧和 `input/` 的接口；
-Wayland 相关类型不得出现在 `rdp/` 的公开 API 中。
+**Data flow never calls back across layers in reverse**: `rdp/` only consumes
+frames from `capture/` and interfaces from `input/`; Wayland types must not
+appear in `rdp/`'s public API.
 
-剪贴板的三个平台约束（改动 clipboard 相关代码前必读）：
-- `data_offer` 同时用于 `selection` 和 `primary_selection`：只有随后的 `selection` 事件
-  才说明一个 offer 属于剪贴板；主选区（划选的文字）绝不能进入剪贴板状态。
-- cutefish-services 会读取并重新发布每一个新 selection：远端内容发布时附带
-  `application/x-cutefish-clipboard`，否则同一内容会被重新发布一次，看起来像新的本地复制。
-- 剪贴板管道的对端可能是非阻塞的、也可能随时停止读取：读写都只能由 worker 的 poll 循环
-  非阻塞地推进，任何读写都不得在 Wayland 事件循环里阻塞等待。我们自己的读端是非阻塞的；
-  交给数据提供方的写端保持阻塞，对方才能以普通 `write_all` 写入超过管道缓冲的数据。
-- 剪贴板载荷有统一上限（`config.clipboard_max_bytes`，默认 20 MiB，环境变量
-  `CUTEFISH_RDP_CLIPBOARD_MAX` 调整，范围 1 MiB–4 GiB）：本地读入、远端格式数据、
-  单个下载文件、下载总量与对外文件广告各自不得超过它。文件下载按 4 MiB 分块流式
-  写盘，协议的大小与偏移都是 64 位；真正受限的是下载落 tmpfs 的内存，以及文本/图片
-  那类无法分块、单条消息就一格的格式数据。大载荷会挤占与显示更新共用同一 RDP
-  连接的带宽，因此默认值必须保持小。
+Three platform constraints for the clipboard (read before changing any
+clipboard code):
 
-## 4. 模块边界与领域
+- `data_offer` is used for both `selection` and `primary_selection`: only the
+  following `selection` event tells us an offer belongs to the clipboard; the
+  primary selection (text selected with the mouse) must never enter clipboard
+  state.
+- cutefish-services reads and republishes every new selection: when publishing
+  remote content, attach `application/x-cutefish-clipboard`, otherwise the same
+  content is republished once and looks like a new local copy.
+- The peer of a clipboard pipe may be non-blocking or may stop reading at any
+  moment: reads and writes may only be advanced non-blockingly by the worker's
+  poll loop, with timeouts; no read or write may block inside the Wayland event
+  loop. Our own read end is non-blocking; the write end handed to a data
+  provider stays blocking so the peer can write more than the pipe buffer with
+  ordinary `write_all`.
+- Clipboard payloads share one ceiling (`config.clipboard_max_bytes`, default
+  20 MiB, configurable via `--clipboard-max`, range 1 MiB–4 GiB): local reads,
+  remote format data, an individual downloaded file, total downloads, and
+  outbound file advertisements must each stay within it. File downloads are
+  streamed to disk in 4 MiB chunks and the protocol sizes/offsets are 64-bit;
+  the real constraints are tmpfs memory for downloads and format-data messages
+  that cannot be chunked (text/images) and must fit in a single message. Large
+  payloads crowd out the display update stream on the shared RDP connection,
+  so the default must stay small.
 
-| 目录 | 唯一职责 | 允许依赖 | 禁止 |
+## 4. Module Boundaries and Domains
+
+| Directory | Sole Responsibility | Allowed Dependencies | Forbidden |
 |---|---|---|---|
-| `src/rdp/` | RDP 连接、认证、图形更新、输入与剪贴板事件收发（`mod.rs` 服务器构建与凭据，`display.rs` 显示更新，`gfx.rs` EGFX 编码与推流，`input.rs` 输入翻译，`clipboard/` CLIPRDR backend、粘贴状态机与客户端文件下载） | `ironrdp-server`, `ironrdp-cliprdr`, `ironrdp-cliprdr-format`, `wayland::capture`, `wayland::input`, `clipboard` 的领域类型, `frame`, `cursor`；文件传输可用 `std::fs`/`tokio::fs` | Wayland API、D-Bus、`clipboard/` 之外的直接文件 I/O |
-| `src/clipboard/` | 剪贴板领域类型（`mod.rs`），MIME ↔ RDP 格式的唯一映射表（`mime.rs`），载荷编解码（`adapter.rs`），URI/路径与 RDP 描述符互转、本地文件枚举（`files.rs`），RDP backend ↔ Wayland worker 的领域桥（`bridge.rs`） | `ironrdp-cliprdr` 与 `ironrdp-cliprdr-format` 的类型, `image`, `std::fs`（仅 `files.rs`）, `tokio`（仅 `bridge.rs`） | Wayland API、IronRDP 会话状态 |
-| `src/frame.rs` | 只保留最新帧的 `FrameSlot`，Wayland worker 与 RDP 层的桥接 | `wayland::capture`, `tokio` | Wayland API、RDP 类型 |
-| `src/cursor.rs` | 启动时读取系统 Xcursor 主题并生成 RDP 指针领域类型 | `std::fs`, `ironrdp-server` 的指针类型 | Wayland API、RDP 会话状态 |
-| `src/tray.rs` | 通过 StatusNotifierItem 暴露托盘图标和服务控制命令 | `ksni`（SNI D-Bus 客户端）、`tokio` | Wayland API、RDP 协议细节 |
-| `src/i18n.rs` | 按系统 locale（LC_ALL → LC_MESSAGES → LANG）选择中英界面文本 | `std::env` | 直接硬编码界面字符串 |
-| `src/wayland/` | 连接 compositor、枚举 global 与全部 wl_output、按名称/序号选择捕获目标（`mod.rs`）；`protocol.rs` 为私有协议 codegen；`capture/`、`input/`、`clipboard/` 为各领域子模块（`clipboard/selection.rs` 只跟踪剪贴板 selection，`clipboard/transfer.rs` 让管道读写不阻塞事件循环） | `wayland-client`, `protocols/`, `libc`（管道与 poll）, `clipboard` 的领域类型与 `mime` | RDP 类型、`clipboard::adapter` |
-| `src/config.rs` | 解析并校验配置；缺项即报错 | `serde` | 默认值掩盖错误 |
-| `src/error.rs` | 统一错误类型与上下文 | `thiserror` | 字符串裸 `Err` |
-| `src/logging.rs` | 初始化 tracing，统一字段 | `tracing` | 在库模块里初始化 subscriber |
+| `src/rdp/` | RDP connections, authentication, graphics updates, input and clipboard event I/O (`mod.rs`: server construction and credentials; `display.rs`: display updates; `gfx.rs`: EGFX encoding and streaming; `input.rs`: input translation; `clipboard/`: CLIPRDR backend, paste state machine, client file downloads) | `ironrdp-server`, `ironrdp-cliprdr`, `ironrdp-cliprdr-format`, `wayland::capture`, `wayland::input`, `clipboard` domain types, `frame`, `cursor`; file transfers may use `std::fs`/`tokio::fs` | Wayland APIs, D-Bus, direct file I/O outside `clipboard/` |
+| `src/clipboard/` | clipboard domain types (`mod.rs`), the single MIME <-> RDP format mapping table (`mime.rs`), payload encode/decode (`adapter.rs`), URI/path <-> RDP descriptor conversion and local file enumeration (`files.rs`), the domain bridge between the RDP backend and the Wayland worker (`bridge.rs`) | types from `ironrdp-cliprdr` and `ironrdp-cliprdr-format`, `image`, `std::fs` (only `files.rs`), `tokio` (only `bridge.rs`) | Wayland APIs, IronRDP session state |
+| `src/frame.rs` | latest-frame-only `FrameSlot`, the bridge between the Wayland worker and the RDP layer | `wayland::capture`, `tokio` | Wayland APIs, RDP types |
+| `src/cursor.rs` | read the system Xcursor theme at startup and produce RDP pointer domain types | `std::fs`, pointer types from `ironrdp-server` | Wayland APIs, RDP session state |
+| `src/tray.rs` | expose a tray icon and service control commands via StatusNotifierItem | `ksni` (SNI D-Bus client), `tokio` | Wayland APIs, RDP protocol details |
+| `src/i18n.rs` | select Chinese/English UI text by system locale (LC_ALL -> LC_MESSAGES -> LANG) | `std::env` | hard-coded UI strings |
+| `src/wayland/` | connect to the compositor, enumerate globals and all wl_outputs, select the capture target by name or index (`mod.rs`); `protocol.rs` is private protocol codegen; `capture/`, `input/`, `clipboard/` are per-domain submodules (`clipboard/selection.rs` tracks only the clipboard selection, `clipboard/transfer.rs` keeps pipe I/O from blocking the event loop) | `wayland-client`, `protocols/`, `libc` (pipes and poll), `clipboard` domain types and `mime` | RDP types, `clipboard::adapter` |
+| `src/config.rs` | parse and validate configuration; error on anything missing | `serde` | default values masking errors |
+| `src/error.rs` | unified error type with context | `thiserror` | bare string `Err` |
+| `src/logging.rs` | initialize tracing with consistent fields | `tracing` | initializing the subscriber in library modules |
 
-**领域类型**放在各模块的 `mod.rs`；跨模块传递的类型只用 `u16/u32`，不使用 `wl_*` 指针。
+**Domain types** live in each module's `mod.rs`; types passed across modules
+use only `u16/u32`, never `wl_*` pointers.
 
-## 5. 技术选型
+## 5. Technology Choices
 
-- RDP 协议：**IronRDP**（MIT OR Apache-2.0），`ironrdp-server` 的
-  `RdpServerDisplay` / `RdpServerDisplayUpdates` / `RdpServerInputHandler` 是接入点。
-  依赖固定在上游 commit（crates.io 的 0.17 尚未包含 32bpp 指针 AND mask 修复）；
-  只读 pin，不 fork，不打补丁。
-- 捕获：**ext-image-copy-capture-v1** + ext-image-capture-source-v1（SHM 优先）。
-- 输入：**cutefish_computer_control_v1**（合成器授权，真实输入优先）。
-- 剪贴板：**wlr-data-control-v1 / ext-data-control-v1**。
-- 不采用：GNOME Remote Desktop（GPLv2、硬编码 Mutter D-Bus）；
-  BUSL 许可证的 RDP server 实现；xrdp/Xwayland（非 Wayland 原生）。
+- RDP protocol: **IronRDP** (MIT OR Apache-2.0), with `RdpServerDisplay`,
+  `RdpServerDisplayUpdates`, and `RdpServerInputHandler` from `ironrdp-server`
+  as integration points. Dependencies are pinned to an upstream commit
+  (crates.io 0.17 does not yet include the 32bpp pointer AND-mask fix);
+  read-only pin, no fork, no patches.
+- Capture: **ext-image-copy-capture-v1** + ext-image-capture-source-v1 (SHM
+  preferred).
+- Input: **cutefish_computer_control_v1** (compositor-authorized, real input
+  takes priority).
+- Clipboard: **wlr-data-control-v1 / ext-data-control-v1**.
+- Not adopted: GNOME Remote Desktop (GPLv2, hard-coded Mutter D-Bus);
+  BUSL-licensed RDP server implementations; xrdp/Xwayland (not Wayland-native).
 
-## 6. 许可证
+## 6. Licensing
 
-本项目自身以 **BSD-3-Clause** 发布，许可证全文在根目录 `LICENSE` 中；
-`Cargo.toml` 的 `license` 字段必须与之一致。
+This project itself is released under **BSD-3-Clause**; the full license text
+is in the root `LICENSE`, and the `license` field in `Cargo.toml` must match it.
 
-### 依赖许可证政策
+### Dependency License Policy
 
-允许：MIT / Apache-2.0 / BSD-3-Clause / ISC。
-禁止：GPL / LGPL（除系统运行时动态链接外）/ AGPL / BUSL / SSPL 的源码进入本仓库。
-上游项目的源码（IronRDP、GNOME Remote Desktop、wayrdp 等）仅作只读参考，
-不进入本仓库，也不作为本 crate 的依赖。
+Allowed: MIT / Apache-2.0 / BSD-3-Clause / ISC.
+Forbidden from entering this repository: GPL / LGPL (except dynamic linking
+against system runtime libraries) / AGPL / BUSL / SSPL source code.
+Upstream project sources (IronRDP, GNOME Remote Desktop, wayrdp, etc.) are
+read-only references; they do not enter this repository and are not
+dependencies of this crate.
 
-## 7. 构建与验证
+## 7. Build and Verification
 
-- **只在 Docker 中构建**：`./scripts/build.sh check|build|test`。
-- 构建镜像定义在 `docker/Dockerfile`；构建结束后清理 dangling 镜像。
-- 构建依赖（rustc、cargo、wayland-dev）只存在于 Docker 镜像内。
-- 每次提交前必须：`cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test`。
-- 集成验证（probe、真实客户端连接）在真实的 Cutefish 图形会话中进行。
-- 本仓库只包含构建、运行本项目所需的内容（源码、协议 XML、构建脚本、
-  README、LICENSE、AGENTS.md）。评审记录、实施计划、研究笔记等内部工作
-  文档放在仓库之外，不随仓库分发。
+- **Build only in Docker**: `./scripts/build.sh check|build|test`.
+- The build image is defined in `docker/Dockerfile`; clean up dangling images
+  after building.
+- Build dependencies (rustc, cargo, wayland-dev) exist only inside the Docker
+  image.
+- Before every commit: `cargo fmt --check`, `cargo clippy -- -D warnings`,
+  `cargo test`.
+- Integration verification (probe, real client connections) is performed in a
+  real Cutefish graphical session.
+- This repository contains only what is needed to build and run this project
+  (source, protocol XML, build scripts, README, LICENSE, AGENTS.md). Review
+  notes, implementation plans, research notes, and other internal working
+  documents live outside the repository and are not distributed with it.
 
-## 8. 路线图
+## 8. Roadmap
 
-已完成：Wayland 捕获、EGFX/NSCodec 图形、输入注入、系统指针、
-显示器枚举与切换、托盘、i18n、剪贴板同步（文字、HTML、图片、文件与目录树，双向，
-含 `CAN_LOCK_CLIPDATA`：对端 Lock 后旧文件选择继续可服务，Unlock 释放）。
+Done: Wayland capture, EGFX/NSCodec graphics, input injection, system pointer,
+monitor enumeration and switching, tray, i18n, clipboard sync (text, HTML,
+images, files and directory trees, bidirectional, including
+`CAN_LOCK_CLIPDATA`: after a peer Lock, previously selected files remain
+servable; Unlock releases them).
 
-不做：超过剪贴板上限（默认 20 MiB，可调，上限 4 GiB）的载荷——下载虽是
-  流式分块，但 tmpfs 内存、单条格式数据消息的大小与显示流带宽才是真正的约束。
-计划中：systemd user 单元、damage tracking、DMA-BUF、多显示器拼接、动态分辨率。
+Not doing: payloads above the clipboard ceiling (default 20 MiB, configurable,
+max 4 GiB) — downloads are streamed in chunks, but tmpfs memory, the size of a
+single format-data message, and display-stream bandwidth are the real
+constraints.
+Planned: systemd user unit, damage tracking, DMA-BUF, multi-monitor stitching,
+dynamic resolution.
