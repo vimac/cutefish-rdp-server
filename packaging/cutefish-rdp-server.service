@@ -1,0 +1,53 @@
+# Systemd user unit for cutefish-rdp-server.
+#
+# Install (see README "Running as a user service"):
+#   mkdir -p ~/.config/systemd/user
+#   cp packaging/cutefish-rdp-server.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now cutefish-rdp-server
+#
+# The ExecStart MUST be the launcher, not the server binary: the compositor's
+# remembered computer-control grant is keyed to the parent executable's path
+# and file signature (dev:ino:ctime). See AGENTS.md security boundaries.
+#
+# Adjust the paths/arguments below to your install. Credentials are passed as
+# an encrypted file so no secret is stored in this unit. To use the quick-start
+# single user instead, replace the --credentials line with:
+#   --user myuser --password secret
+# (not recommended: the password is visible to anyone who can read the unit).
+
+[Unit]
+Description=Cutefish RDP server
+Documentation=https://github.com/vimac/cutefish-rdp-server
+# cutefish-session starts the compositor directly, not via systemd, and does
+# not activate graphical-session.target. So we start with the user session
+# (default.target) and wait for the Wayland socket below instead of ordering
+# against a unit that never becomes active. If your session DOES activate
+# graphical-session.target, you may prefer After=/WantedBy= that target.
+
+[Service]
+Type=simple
+Environment=WAYLAND_DISPLAY=cutefish-0
+Environment=CUTEFISH_RDP_LOG=info
+# XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS come from the user manager.
+
+# Wait up to 30s for the compositor's Wayland socket; avoids a start race on
+# login. In a systemd unit "$" must be escaped as "$$".
+ExecStartPre=/bin/sh -c 'for i in $$(seq 1 30); do [ -S "$$XDG_RUNTIME_DIR/$$WAYLAND_DISPLAY" ] && exit 0; sleep 1; done; echo "Wayland socket $$XDG_RUNTIME_DIR/$$WAYLAND_DISPLAY not ready" >&2; exit 1'
+
+ExecStart=/usr/bin/cutefish-rdp-launcher \
+    --listen 0.0.0.0:3389 \
+    --allow-lan \
+    --credentials /var/lib/cutefish-rdp/credentials \
+    --cert /var/lib/cutefish-rdp/cert.pem \
+    --max-fps 30
+
+Restart=on-failure
+RestartSec=3
+# On compositor restart the control grant is revoked and the server exits with
+# an error; on-failure restart re-requests it (no prompt while the launcher's
+# remembered signature is still valid).
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

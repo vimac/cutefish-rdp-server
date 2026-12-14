@@ -85,6 +85,48 @@ On the target machine the full deploy sequence (build, install, refresh the
 compositor grant, restart it, start with arguments) is automated by
 [`scripts/deploy.sh`](scripts/deploy.sh).
 
+## Running as a user service
+
+For autostart, install the supplied systemd **user** unit. It runs the
+launcher (required for the compositor's trusted-parent authorization), waits
+for the Wayland socket, and restarts if the compositor restarts and revokes
+computer control.
+
+```bash
+# One-time setup
+mkdir -p ~/.config/systemd/user
+cp packaging/cutefish-rdp-server.service ~/.config/systemd/user/
+# Edit the unit: set the correct --credentials / --cert paths and options.
+systemctl --user daemon-reload
+systemctl --user enable --now cutefish-rdp-server
+
+# Day-to-day
+systemctl --user status cutefish-rdp-server
+journalctl --user -u cutefish-rdp-server -f
+systemctl --user restart cutefish-rdp-server
+```
+
+Notes specific to this setup:
+
+- The unit starts at login (`WantedBy=default.target`) and uses an
+  `ExecStartPre` that waits up to 30 s for `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`.
+  Cutefish starts its compositor from `cutefish-session`, not via systemd and
+  without activating `graphical-session.target`, so the unit does not order
+  against that target. If your session does activate it, switching
+  `After=`/`WantedBy=` to `graphical-session.target` is also fine.
+- **No secret in the unit**: it passes `--credentials` pointing at the
+  encrypted file. If you use `--user`/`--password` instead, remember the
+  password is readable by anyone who can read the unit file.
+- `WAYLAND_DISPLAY=cutefish-0` is set in the unit. If your compositor uses a
+  different socket name, edit that `Environment=` line. `XDG_RUNTIME_DIR` and
+  `DBUS_SESSION_BUS_ADDRESS` come from the user manager.
+- **After every redeploy that replaces `/usr/bin/cutefish-rdp-launcher`**, its
+  file signature changes. Stop the service, run
+  [`scripts/refresh_allowed_apps.py`](scripts/refresh_allowed_apps.py), restart
+  the compositor, then start the service again — otherwise it will fail at the
+  authorization prompt. `scripts/deploy.sh` performs this sequence for
+  direct-start deployments; do it manually when running under systemd.
+
 ## Options
 
 Every service setting is a command-line argument. The only environment

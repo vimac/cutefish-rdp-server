@@ -227,5 +227,5 @@ Not doing: payloads above the clipboard ceiling (default 20 MiB, configurable,
 max 4 GiB) — downloads are streamed in chunks, but tmpfs memory, the size of a
 single format-data message, and display-stream bandwidth are the real
 constraints.
-Planned: systemd user unit, damage tracking, DMA-BUF, multi-monitor stitching,
-dynamic resolution.
+Done: systemd user unit (`packaging/cutefish-rdp-server.service`) for autostart.
+Planned: damage tracking, DMA-BUF, multi-monitor stitching, dynamic resolution.
