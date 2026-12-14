@@ -68,6 +68,27 @@ impl FrameSlot {
         self.notify.notify_one();
     }
 
+    /// Report the size a capture session was set up for, before any frame is
+    /// published. A new connection negotiates its size from this value; when
+    /// the desktop resolution changes while idle (no client), the worker
+    /// rebuilds its session and reports the new size here immediately, so a
+    /// reconnect reads the current physical resolution rather than the last
+    /// frame's stale size.
+    pub fn report_size(&self, width: u16, height: u16) {
+        let changed = {
+            let mut current = self.size.lock().expect("frame slot lock poisoned");
+            if *current != (width, height) {
+                *current = (width, height);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.size_notify.notify_waiters();
+        }
+    }
+
     /// Current captured size, or `None` before the first frame.
     pub fn size(&self) -> Option<(u16, u16)> {
         let size = *self.size.lock().expect("frame slot lock poisoned");
@@ -125,6 +146,16 @@ mod tests {
         assert_eq!(slot.size(), None);
         slot.publish(frame(1));
         assert_eq!(slot.size(), Some((2, 2)));
+    }
+
+    #[test]
+    fn report_size_updates_without_a_published_frame() {
+        let slot = FrameSlot::new();
+        assert_eq!(slot.size(), None);
+        // A rebuilt capture session reports its size before any frame is
+        // published; a reconnect must read this, not a stale frame size.
+        slot.report_size(1920, 1080);
+        assert_eq!(slot.size(), Some((1920, 1080)));
     }
 
     #[tokio::test]

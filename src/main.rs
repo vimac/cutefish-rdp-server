@@ -55,12 +55,17 @@ fn wayland_worker(
             return;
         }
     };
+    {
+        let (width, height) = capture.size();
+        frames.report_size(width as u16, height as u16);
+    }
     loop {
         while let Ok(command) = control_rx.try_recv() {
             match command {
                 WorkerCommand::RecreateCapture(name) => match recreate_capture(&mut desktop, &name)
                 {
                     Ok((session, (width, height))) => {
+                        frames.report_size(width as u16, height as u16);
                         capture = session;
                         tracing::info!(
                             name = %name,
@@ -113,8 +118,14 @@ fn wayland_worker(
                 }
                 match CaptureSession::new(&mut desktop, &output) {
                     Ok(session) => {
+                        let (width, height) = session.size();
+                        frames.report_size(width as u16, height as u16);
                         capture = session;
-                        tracing::info!("capture session rebuilt after a capture failure");
+                        tracing::info!(
+                            width,
+                            height,
+                            "capture session rebuilt after a capture failure"
+                        );
                     }
                     Err(rebuild_err) => {
                         tracing::error!(
