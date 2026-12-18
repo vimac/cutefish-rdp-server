@@ -10,11 +10,14 @@
 # remembered computer-control grant is keyed to the parent executable's path
 # and file signature (dev:ino:ctime). See AGENTS.md security boundaries.
 #
-# Adjust the paths/arguments below to your install. Credentials are passed as
-# an encrypted file so no secret is stored in this unit. To use the quick-start
-# single user instead, replace the --credentials line with:
-#   --user myuser --password secret
-# (not recommended: the password is visible to anyone who can read the unit).
+# Adjust the arguments below to your install. Credentials are passed as an
+# encrypted file in the user's own home (%h), so no root setup and no secret
+# in this unit. Create it once with:
+#   cutefish-rdp-server credentials \
+#       ~/.local/share/cutefish-rdp/credentials add <username>
+# To use the quick-start single user instead, replace the --credentials line
+# with --user myuser --password secret (not recommended: the password is
+# readable by anyone who can read the unit).
 
 [Unit]
 Description=Cutefish RDP server
@@ -38,8 +41,8 @@ ExecStartPre=/bin/sh -c 'for i in $$(seq 1 30); do [ -S "$$XDG_RUNTIME_DIR/$$WAY
 ExecStart=/usr/bin/cutefish-rdp-launcher \
     --listen 0.0.0.0:3389 \
     --allow-lan \
-    --credentials /var/lib/cutefish-rdp/credentials \
-    --cert /var/lib/cutefish-rdp/cert.pem \
+    --credentials %h/.local/share/cutefish-rdp/credentials \
+    --cert %h/.local/share/cutefish-rdp/cert.pem \
     --max-fps 30
 
 Restart=on-failure

@@ -1,0 +1,86 @@
+#!/bin/sh
+# Grant (or revoke) the Cutefish compositor's permission for cutefish-rdp-server
+# to capture the screen and inject input.
+#
+# The compositor only exposes its capture / computer-control Wayland globals to
+# executables listed on its command line. There is no config-file or runtime
+# way to grant them, so this script installs a small wrapper at
+# /usr/bin/cutefish-compositor that forwards to the original binary with the
+# three RDP clients added. It is deliberately a separate, explicit command:
+# installing the package alone does NOT silently broaden the compositor's trust.
+#
+# Usage (as root):
+#   cutefish-rdp-authorize          # grant
+#   cutefish-rdp-authorize --remove # revoke / restore the original binary
+#
+# The compositor must be restarted (log out and back in) for the change to
+# take effect. Re-run this script after a compositor package upgrade, which
+# replaces the wrapper with the stock binary.
+
+set -eu
+
+COMPOSITOR=/usr/bin/cutefish-compositor
+ORIGINAL=/usr/bin/cutefish-compositor.orig-rdp
+SERVER=/usr/bin/cutefish-rdp-server
+MARKER='cutefish-rdp-server wrapper'
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "cutefish-rdp-authorize: run as root (sudo cutefish-rdp-authorize)" >&2
+    exit 1
+fi
+
+is_our_wrapper() {
+    [ -f "$COMPOSITOR" ] && grep -qF "$MARKER" "$COMPOSITOR" 2>/dev/null
+}
+
+case "${1:-}" in
+    --remove)
+        if is_our_wrapper; then
+            if [ ! -f "$ORIGINAL" ]; then
+                echo "cutefish-rdp-authorize: original compositor missing at $ORIGINAL" >&2
+                exit 1
+            fi
+            cp -f "$ORIGINAL" "$COMPOSITOR"
+            echo "Compositor authorization removed. Log out and back in to apply."
+        else
+            echo "No cutefish-rdp-server wrapper installed; nothing to remove."
+        fi
+        ;;
+    "")
+        if is_our_wrapper; then
+            echo "Compositor already authorizes cutefish-rdp-server; nothing to do."
+            exit 0
+        fi
+        if [ ! -x "$SERVER" ]; then
+            echo "cutefish-rdp-authorize: $SERVER not installed" >&2
+            exit 1
+        fi
+        # Save the original ELF once, only if the current binary is not our
+        # wrapper and no saved copy exists.
+        if [ ! -f "$ORIGINAL" ]; then
+            if [ ! -f "$COMPOSITOR" ]; then
+                echo "cutefish-rdp-authorize: $COMPOSITOR not found" >&2
+                exit 1
+            fi
+            cp -a "$COMPOSITOR" "$ORIGINAL"
+        fi
+        tmp=$(mktemp)
+        cat > "$tmp" <<EOF
+#!/bin/sh
+# $MARKER — installed by cutefish-rdp-authorize; remove with --remove
+exec $ORIGINAL \\
+    --capture-client $SERVER \\
+    --clipboard-client $SERVER \\
+    --computer-control-client $SERVER \\
+    "\$@"
+EOF
+        chmod 0755 "$tmp"
+        mv -f "$tmp" "$COMPOSITOR"
+        echo "Compositor now authorizes cutefish-rdp-server for capture, clipboard and input."
+        echo "Log out and back in (or restart the graphical session) to apply."
+        ;;
+    *)
+        echo "usage: cutefish-rdp-authorize [--remove]" >&2
+        exit 2
+        ;;
+esac

@@ -73,6 +73,22 @@ pub fn ensure_key(path: &Path) -> Result<Key<Aes256Gcm>> {
 fn write_secret(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
 
+    // The credentials path is user-supplied; create its parent so a first-run
+    // `credentials --file <new dir>/credentials add <user>` works without a
+    // separate mkdir. 0700 keeps any newly created directory private.
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|err| Error::System {
+                operation: "create the credentials directory",
+                detail: format!("{}: {err}", parent.display()),
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(true)

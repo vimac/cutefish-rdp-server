@@ -33,6 +33,10 @@ Both binaries land in `target/release/`: `cutefish-rdp-server` and the tiny
 
 ## Quick start
 
+**Prerequisite:** the compositor must trust the server — see
+[Compositor authorization](#compositor-authorization). With the .deb package,
+run `sudo cutefish-rdp-authorize` once and log back in before continuing.
+
 Run this in a terminal **inside the graphical session you want to share**.
 The session already provides `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`, so no
 environment setup is needed:
@@ -54,14 +58,16 @@ For real use, store users in an **encrypted credentials file** instead of
 passing a password as an argument:
 
 ```bash
-cutefish-rdp-server credentials --file /var/lib/cutefish-rdp/credentials add <username>
-cutefish-rdp-server credentials --file /var/lib/cutefish-rdp/credentials list
-cutefish-rdp-server credentials --file /var/lib/cutefish-rdp/credentials remove <username>
+CREDS=~/.local/share/cutefish-rdp/credentials
+cutefish-rdp-server credentials --file "$CREDS" add <username>
+cutefish-rdp-server credentials --file "$CREDS" list
+cutefish-rdp-server credentials --file "$CREDS" remove <username>
 ```
 
 `add` prompts for the password without echoing (a piped line also works).
-The file is written AES-256-GCM-encrypted; a 32-byte key file
-(`credentials.key`) is generated next to it with mode `0600` on first use.
+The parent directory is created on first use (mode `0700`). The file is
+written AES-256-GCM-encrypted; a 32-byte key file (`credentials.key`) is
+generated next to it with mode `0600` on first use.
 Keep both files private: the encryption protects a leaked or synced-away
 file, not a process running as the same user, because the key lives on the
 same machine. Remove or add users any time — edits apply without restarting
@@ -74,10 +80,9 @@ CredSSP; every user also works over a non-NLA logon.
 Then start the server with just the file:
 
 ```bash
-WAYLAND_DISPLAY=cutefish-0 \
 cutefish-rdp-server --listen 0.0.0.0:3389 --allow-lan \
-    --credentials /var/lib/cutefish-rdp/credentials \
-    --cert /var/lib/cutefish-rdp/cert.pem
+    --credentials ~/.local/share/cutefish-rdp/credentials \
+    --cert ~/.local/share/cutefish-rdp/cert.pem
 ```
 
 The encrypted file takes priority if `--user`/`--password` are also given.
@@ -172,9 +177,10 @@ bring your own, place both files there yourself or generate a pair with
 OpenSSL:
 
 ```bash
+mkdir -p ~/.local/share/cutefish-rdp
 openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
-    -keyout /var/lib/cutefish-rdp/key.pem \
-    -out /var/lib/cutefish-rdp/cert.pem \
+    -keyout ~/.local/share/cutefish-rdp/key.pem \
+    -out ~/.local/share/cutefish-rdp/cert.pem \
     -subj "/CN=$(hostname -f)"
 ```
 
@@ -198,12 +204,25 @@ encoding time at several resolutions, to gauge the host's encoding ceiling.
 
 The Cutefish compositor only grants screen capture and computer control to
 trusted executables, identified by the absolute path of `/proc/<pid>/exe`
-and the same UID. Two ways in:
+and the same UID. It exposes the corresponding Wayland globals only to
+executables named on its command line (`--capture-client`,
+`--clipboard-client`, `--computer-control-client`). There is no config-file
+switch, so some setup is required — this is a deliberate security boundary,
+and installing the package does **not** silently grant it.
 
-- Patch `cutefish-compositor` (two allow-list entries) so
-  `/usr/bin/cutefish-rdp-server` is trusted by default; or
-- launch the compositor with `--capture-client <path>` and
-  `--computer-control-client <path>`.
+**After installing the .deb, run the authorization helper once:**
+
+```bash
+sudo cutefish-rdp-authorize
+# log out and back in (restart the compositor) for it to take effect
+```
+
+The helper installs a small wrapper at `/usr/bin/cutefish-compositor` that
+forwards to the original binary with the RDP clients added. It is idempotent
+and reversible (`sudo cutefish-rdp-authorize --remove`). Re-run it after a
+compositor package upgrade, which replaces the wrapper with the stock binary.
+Building from source, you can instead launch the compositor directly with the
+three client paths above.
 
 For unattended startup without the authorization dialog, the compositor's
 remembered-apps mechanism keys on the requesting process's parent executable
