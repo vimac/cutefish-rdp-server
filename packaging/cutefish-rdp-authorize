@@ -41,6 +41,7 @@ case "${1:-}" in
                 exit 1
             fi
             cp -f "$ORIGINAL" "$COMPOSITOR"
+            rm -f "$ORIGINAL"
             echo "Compositor authorization removed. Log out and back in to apply."
         else
             echo "No cutefish-rdp-server wrapper installed; nothing to remove."
