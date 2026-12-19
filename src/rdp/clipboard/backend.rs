@@ -199,6 +199,13 @@ pub struct ClipboardBackend {
     incoming: IncomingPaste,
     /// Signalled on Drop so the watcher task exits with the connection.
     watcher_stop: watch::Sender<bool>,
+    /// Set by `on_ready`: the first FormatList after the channel becomes ready
+    /// announces the clipboard the client already held at connect time, not a
+    /// copy made in this session. A file left there (e.g. a large video on a
+    /// Mac) is not meant to be fetched, and some clients answer the resulting
+    /// request with a malformed FileContentsResponse that kills the whole
+    /// connection. Ignore that one initial announcement only.
+    initial_announcement: bool,
 }
 
 impl Drop for ClipboardBackend {
@@ -231,6 +238,7 @@ impl ClipboardBackend {
             },
             incoming: IncomingPaste::default(),
             watcher_stop: watch::channel(false).0,
+            initial_announcement: false,
         }
     }
 
@@ -384,6 +392,10 @@ impl CliprdrBackend for ClipboardBackend {
 
     fn on_ready(&mut self) {
         tracing::info!("CLIPRDR channel ready; watching the local clipboard");
+        // The next FormatList is the client's connect-time clipboard. Do not
+        // fetch from it (see `initial_announcement`); only copies made after
+        // this point are synced into the local clipboard.
+        self.initial_announcement = true;
         // The clipboard is not pushed on connect: the client's own FormatList
         // replaces the local clipboard with what the client already has, and
         // advertising on top of that would leave it with a stale format list.
@@ -399,6 +411,20 @@ impl CliprdrBackend for ClipboardBackend {
         // Whatever the client's clipboard held before is gone from there, and
         // so is anything still being fetched from it.
         self.shared.changed();
+        if self.initial_announcement {
+            self.initial_announcement = false;
+            // The first FormatList is the clipboard the client already held
+            // at connect time, not a copy made in this session. It was never
+            // meant to be pasted here. Fetching it — especially a file such as
+            // a large video left on a Mac clipboard — is unnecessary and can
+            // make some clients answer with a malformed FileContentsResponse
+            // that terminates the whole RDP connection. Later, genuine copies
+            // are fetched as usual.
+            tracing::info!(
+                "ignoring the client's initial clipboard announcement (nothing was copied in this session yet)"
+            );
+            return;
+        }
         let now = Instant::now();
         for format in self.incoming.begin(available_formats, now) {
             self.shared
@@ -726,6 +752,9 @@ mod tests {
     /// the IronRDP core does.
     fn announce_file_copy(rig: &Rig) {
         let mut backend = rig.backend();
+        // Consume the connect-time announcement if the channel was marked
+        // ready; a real client always sends its stale clipboard first.
+        backend.on_remote_copy(&[]);
         backend.on_remote_copy(&[file_copy()]);
         backend.on_remote_file_list(&[FileDescriptor::new("old.txt").with_file_size(3)], None);
     }
@@ -747,6 +776,30 @@ mod tests {
         };
         assert!(request.flags.contains(FileContentsFlags::RANGE));
         request
+    }
+
+    #[tokio::test]
+    async fn the_connect_time_clipboard_is_not_fetched() {
+        let mut rig = Rig::new();
+        // CLIPRDR ready, then the client's connect-time clipboard announces a
+        // file (e.g. a video left on a Mac clipboard). It was never copied in
+        // this session, so nothing must be requested from it.
+        rig.backend().on_ready();
+        rig.backend().on_remote_copy(&[file_copy()]);
+        rig.backend()
+            .on_remote_file_list(&[FileDescriptor::new("video.mp4").with_file_size(99)], None);
+        assert!(
+            rig.events.try_recv().is_err(),
+            "the initial clipboard announcement must not be fetched"
+        );
+
+        // A genuine copy after connect is fetched as usual.
+        announce_file_copy(&rig);
+        let event = rig.next_event().await;
+        assert!(
+            matches!(event, ClipboardMessage::SendInitiatePaste(_)),
+            "a later copy must be requested"
+        );
     }
 
     #[tokio::test]
