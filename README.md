@@ -224,6 +224,13 @@ compositor package upgrade, which replaces the wrapper with the stock binary.
 Building from source, you can instead launch the compositor directly with the
 three client paths above.
 
+**First connection:** the compositor shows a one-time authorization dialog.
+Approve it once. That consent is remembered (see below), so subsequent starts
+— including unattended ones — need no prompt. If the service stalls at
+"requesting computer control" or reports the global is missing, the helper
+has not been run, the compositor has not been restarted since, or the dialog
+is still waiting on screen.
+
 For unattended startup without the authorization dialog, the compositor's
 remembered-apps mechanism keys on the requesting process's parent executable
 and its file signature. The Rust launcher at
