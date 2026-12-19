@@ -265,7 +265,10 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
-    tracing::info!("requesting computer control before accepting RDP connections");
+    tracing::info!(
+        "requesting computer control before accepting RDP connections; \
+         if the compositor shows an authorization dialog, approve it once on the desktop"
+    );
     desktop.ensure_control()?;
     tracing::info!("computer control is ready for remote input");
     let first = desktop.capture_first(&selected_proxy)?;
